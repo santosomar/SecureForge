@@ -1,0 +1,256 @@
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: secureforge-build-pipeline
+  namespace: secureforge
+  labels:
+    app.kubernetes.io/part-of: secureforge
+    app.kubernetes.io/managed-by: secureforge
+spec:
+  description: |
+    SecureForge full build pipeline:
+    Build → SBOM → Sign → Scan → Compliance Gate → Push → Changelog
+
+  params:
+    - name: image-config
+      type: string
+      description: Path to SecureForge ImageConfig YAML
+    - name: image-name
+      type: string
+      description: Image name (e.g., python3)
+    - name: registry
+      type: string
+      default: registry.internal
+      description: Target OCI registry
+    - name: registry-prefix
+      type: string
+      default: registry.internal/secureforge
+      description: Full registry prefix
+    - name: git-sha
+      type: string
+      description: Git commit SHA for build metadata
+    - name: archs
+      type: string
+      default: "x86_64,aarch64"
+      description: Comma-separated target architectures
+    - name: signing-method
+      type: string
+      default: "keyless"
+      description: "Signing method: keyless or key-based"
+    - name: compliance-frameworks
+      type: string
+      default: "cis-docker-1.6,nist-sp800-190"
+      description: Comma-separated compliance frameworks to check
+    - name: fail-on-severity
+      type: string
+      default: "CRITICAL"
+      description: Minimum CVE severity to fail pipeline
+    - name: push-to-registry
+      type: string
+      default: "true"
+      description: Whether to push the final image
+
+  workspaces:
+    - name: source
+      description: Git source workspace
+    - name: build-output
+      description: Build artifacts workspace
+    - name: cosign-keys
+      optional: true
+      description: Cosign signing keys (for key-based signing)
+    - name: registry-credentials
+      description: OCI registry credentials
+
+  results:
+    - name: image-digest
+      description: Final image digest
+      value: $(tasks.build.results.image-digest)
+    - name: sbom-path
+      description: Path to generated SBOM
+      value: $(tasks.generate-sbom.results.sbom-path)
+    - name: gate-status
+      description: Compliance gate result
+      value: $(tasks.compliance-gate.results.gate-status)
+
+  tasks:
+    # ─────────────────────────────────────────────────────────────────────────
+    # Task 1: Build image
+    # ─────────────────────────────────────────────────────────────────────────
+    - name: build
+      taskRef:
+        name: secureforge-build
+      workspaces:
+        - name: source
+          workspace: source
+        - name: output
+          workspace: build-output
+        - name: registry-credentials
+          workspace: registry-credentials
+      params:
+        - name: image-config
+          value: $(params.image-config)
+        - name: image-name
+          value: $(params.image-name)
+        - name: registry-prefix
+          value: $(params.registry-prefix)
+        - name: archs
+          value: $(params.archs)
+        - name: git-sha
+          value: $(params.git-sha)
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # Task 2: Generate SBOM
+    # ─────────────────────────────────────────────────────────────────────────
+    - name: generate-sbom
+      taskRef:
+        name: secureforge-sbom
+      runAfter:
+        - build
+      workspaces:
+        - name: output
+          workspace: build-output
+        - name: registry-credentials
+          workspace: registry-credentials
+      params:
+        - name: image-ref
+          value: $(tasks.build.results.image-tag)
+        - name: formats
+          value: "spdx-json,cyclonedx-json"
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # Task 3: Sign image and attach attestations
+    # ─────────────────────────────────────────────────────────────────────────
+    - name: sign
+      taskRef:
+        name: secureforge-sign
+      runAfter:
+        - generate-sbom
+      workspaces:
+        - name: output
+          workspace: build-output
+        - name: cosign-keys
+          workspace: cosign-keys
+        - name: registry-credentials
+          workspace: registry-credentials
+      params:
+        - name: image-ref
+          value: $(tasks.build.results.image-tag)
+        - name: signing-method
+          value: $(params.signing-method)
+        - name: sbom-file
+          value: $(tasks.generate-sbom.results.sbom-path)
+        - name: provenance-file
+          value: $(tasks.build.results.provenance-file)
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # Task 4: CVE + Compliance scan
+    # ─────────────────────────────────────────────────────────────────────────
+    - name: scan
+      taskRef:
+        name: secureforge-scan
+      runAfter:
+        - build
+      workspaces:
+        - name: source
+          workspace: source
+        - name: output
+          workspace: build-output
+        - name: registry-credentials
+          workspace: registry-credentials
+      params:
+        - name: image-ref
+          value: $(tasks.build.results.image-tag)
+        - name: image-config
+          value: $(params.image-config)
+        - name: frameworks
+          value: $(params.compliance-frameworks)
+        - name: fail-on-severity
+          value: $(params.fail-on-severity)
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # Task 5: Compliance gate decision
+    # ─────────────────────────────────────────────────────────────────────────
+    - name: compliance-gate
+      taskRef:
+        name: secureforge-gate
+      runAfter:
+        - scan
+        - sign
+      workspaces:
+        - name: output
+          workspace: build-output
+      params:
+        - name: image-ref
+          value: $(tasks.build.results.image-tag)
+        - name: scan-report
+          value: $(tasks.scan.results.report-file)
+        - name: require-signature
+          value: "true"
+        - name: require-sbom
+          value: "true"
+        - name: max-critical-cves
+          value: "0"
+        - name: max-high-cves
+          value: "0"
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # Task 6: Push image (only if gate passes)
+    # ─────────────────────────────────────────────────────────────────────────
+    - name: push
+      taskRef:
+        name: secureforge-push
+      runAfter:
+        - compliance-gate
+      when:
+        - input: $(params.push-to-registry)
+          operator: in
+          values: ["true"]
+        - input: $(tasks.compliance-gate.results.gate-status)
+          operator: in
+          values: ["PASS"]
+      workspaces:
+        - name: registry-credentials
+          workspace: registry-credentials
+      params:
+        - name: image-ref
+          value: $(tasks.build.results.image-tag)
+        - name: registry
+          value: $(params.registry)
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # Task 7: Generate changelog
+    # ─────────────────────────────────────────────────────────────────────────
+    - name: changelog
+      taskRef:
+        name: secureforge-changelog
+      runAfter:
+        - push
+      workspaces:
+        - name: source
+          workspace: source
+        - name: output
+          workspace: build-output
+        - name: registry-credentials
+          workspace: registry-credentials
+      params:
+        - name: image-name
+          value: $(params.image-name)
+        - name: registry-prefix
+          value: $(params.registry-prefix)
+        - name: to-tag
+          value: latest
+
+  finally:
+    # Always run cleanup and notification
+    - name: notify
+      taskRef:
+        name: secureforge-notify
+      params:
+        - name: pipeline-status
+          value: $(tasks.push.status)
+        - name: image-name
+          value: $(params.image-name)
+        - name: image-ref
+          value: $(tasks.build.results.image-tag)
+        - name: gate-status
+          value: $(tasks.compliance-gate.results.gate-status)

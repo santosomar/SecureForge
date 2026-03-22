@@ -1,0 +1,102 @@
+# SecureForge Signature Verification Policy
+# Used by admission controllers, Kubernetes policy engines, and CLI tools
+apiVersion: secureforge.io/v1
+kind: VerificationPolicy
+metadata:
+  name: secureforge-verification
+  description: "Signature verification rules for consumers of SecureForge images"
+  version: "1.0.0"
+
+# Rules evaluated in order — first match wins
+rules:
+  # Production images: strict verification
+  - id: "prod-images"
+    name: "Production SecureForge Images"
+    image-pattern: "registry.internal/secureforge/prod/*"
+    verification:
+      require-signature: true
+      trusted-keys:
+        - public-key: "/keys/cosign-prod.pub"
+          key-id: "cosign-prod-2026"
+      require-attestations:
+        - type: "spdx"
+          min-packages: 1
+        - type: "slsa"
+          min-level: 2
+      require-rekor-entry: true
+      max-image-age-days: 30
+      on-failure: "deny"
+
+  # Staging images: keyless verification
+  - id: "staging-images"
+    name: "Staging SecureForge Images"
+    image-pattern: "registry.internal/secureforge/staging/*"
+    verification:
+      require-signature: true
+      keyless:
+        oidc-issuer: "https://token.actions.githubusercontent.com"
+        certificate-identity-regexp: "https://github.com/org/secureforge/.*"
+      require-attestations:
+        - type: "spdx"
+          min-packages: 1
+      require-rekor-entry: true
+      max-image-age-days: 7
+      on-failure: "warn"
+
+  # Base images: strictest verification
+  - id: "base-images"
+    name: "SecureForge Base Images"
+    image-pattern: "registry.internal/secureforge/base/*"
+    verification:
+      require-signature: true
+      trusted-keys:
+        - public-key: "/keys/cosign-prod.pub"
+          key-id: "cosign-prod-2026"
+      require-attestations:
+        - type: "spdx"
+        - type: "slsa"
+          min-level: 2
+        - type: "vuln"
+      require-rekor-entry: true
+      max-image-age-days: 14
+      on-failure: "deny"
+
+  # Deny all unsigned images from our namespace
+  - id: "deny-unsigned"
+    name: "Deny unsigned images from secureforge registry"
+    image-pattern: "registry.internal/secureforge/*"
+    verification:
+      require-signature: true
+      on-failure: "deny"
+
+  # External images: warn only
+  - id: "external-images"
+    name: "External images — warning only"
+    image-pattern: "docker.io/*"
+    verification:
+      require-signature: false
+      on-failure: "warn"
+      warning-message: >
+        External image from docker.io — not signed by SecureForge.
+        Replace with equivalent SecureForge image from internal registry.
+
+# Kubernetes admission controller config (for Connaisseur/Kyverno/OPA Gatekeeper)
+admission-controller:
+  mode: "enforce"   # enforce or audit
+  namespaces:
+    enforce:
+      - "production"
+      - "staging"
+    audit:
+      - "development"
+    exempt:
+      - "kube-system"
+      - "cert-manager"
+  dry-run-namespaces:
+    - "sandbox"
+
+# Cache configuration for verification results
+cache:
+  enabled: true
+  ttl-seconds: 300
+  max-entries: 1000

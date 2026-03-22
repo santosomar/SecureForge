@@ -1,0 +1,66 @@
+# SecureForge Package Build — CA Certificate Bundle
+apiVersion: secureforge.io/v1
+kind: PackageBuild
+metadata:
+  name: ca-certificates
+  description: "Mozilla CA certificate bundle with enterprise CA additions"
+
+package:
+  name: ca-certificates-bundle
+  version: "20240203"
+  epoch: 0
+  description: "CA certificates bundle from Mozilla + enterprise CAs"
+  license: "MPL-2.0"
+  url: "https://curl.se/docs/caextract.html"
+  dependencies:
+    runtime: []
+
+environment:
+  packages:
+    - curl
+    - openssl
+    - python3
+
+pipeline:
+  - name: fetch-mozilla-bundle
+    runs: |
+      curl -fSL \
+        "https://curl.se/ca/cacert.pem" \
+        -o "${SRCDIR}/cacert.pem"
+      curl -fSL \
+        "https://curl.se/ca/cacert.pem.sha256" \
+        -o "${SRCDIR}/cacert.pem.sha256"
+      cd "${SRCDIR}"
+      sha256sum -c cacert.pem.sha256
+
+  - name: add-enterprise-cas
+    runs: |
+      # Copy enterprise CA certs from build context if they exist
+      if [ -d "/work/enterprise-cas" ]; then
+        for cert in /work/enterprise-cas/*.pem /work/enterprise-cas/*.crt; do
+          [ -f "$cert" ] || continue
+          echo "# Enterprise CA: $(basename $cert)" >> "${SRCDIR}/cacert.pem"
+          cat "$cert" >> "${SRCDIR}/cacert.pem"
+          echo "" >> "${SRCDIR}/cacert.pem"
+        done
+      fi
+
+  - name: install
+    runs: |
+      mkdir -p "${DESTDIR}/etc/ssl/certs"
+      mkdir -p "${DESTDIR}/usr/share/ca-certificates"
+
+      cp "${SRCDIR}/cacert.pem" "${DESTDIR}/etc/ssl/certs/ca-certificates.crt"
+      ln -sf ca-certificates.crt \
+        "${DESTDIR}/etc/ssl/certs/ca-bundle.crt"
+      ln -sf ../../../etc/ssl/certs/ca-certificates.crt \
+        "${DESTDIR}/usr/share/ca-certificates/ca-bundle.crt"
+
+  - name: hash-bundle
+    runs: |
+      # Create OpenSSL c_rehash-compatible symlinks
+      cd "${DESTDIR}/etc/ssl/certs"
+      openssl x509 -hash -noout -in ca-certificates.crt | \
+        while read h; do
+          ln -sf ca-certificates.crt "${h}.0" 2>/dev/null || true
+        done

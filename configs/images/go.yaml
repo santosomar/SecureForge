@@ -1,0 +1,97 @@
+# SecureForge Image Configuration — Go Runtime Distroless
+# Note: Go apps are typically compiled statically; use configs/base/static.yaml
+# This image provides the go runtime and CGO support for apps needing it.
+apiVersion: secureforge.io/v1
+kind: ImageConfig
+metadata:
+  name: go
+  version: "1.22.2"
+  description: "Minimal Go runtime distroless image — for CGO applications"
+  maintainer: "security-team@org.com"
+  labels:
+    org.secureforge.variant: "distroless"
+    org.secureforge.language: "go"
+    org.secureforge.language-version: "1.22"
+    org.secureforge.compliance: "cis,nist"
+    org.secureforge.base: "glibc-base"
+    org.secureforge.note: "For pure-go (no CGO) binaries, use secureforge/static instead"
+
+contents:
+  repositories:
+    - name: wolfi
+      url: https://packages.wolfi.dev/os
+      key: https://packages.wolfi.dev/os/wolfi-signing.rsa.pub
+  packages:
+    # Go runtime libraries (not the Go toolchain — that goes in the build stage)
+    - libgcc
+    - libstdc++
+    # glibc for CGO
+    - glibc
+    - glibc-locale-posix
+    # TLS
+    - ca-certificates-bundle
+    - openssl
+    # Time zones
+    - tzdata
+
+accounts:
+  groups:
+    - groupname: nonroot
+      gid: 65532
+  users:
+    - username: nonroot
+      uid: 65532
+      gid: 65532
+      shell: /sbin/nologin
+      home: /home/nonroot
+  run-as: 65532
+
+entrypoint:
+  shell: false
+  # Consumers set their binary as entrypoint in multi-stage Dockerfile
+
+environment:
+  PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+  GOTRACEBACK: single
+  SSL_CERT_FILE: /etc/ssl/certs/ca-certificates.crt
+
+paths:
+  - path: /app
+    type: directory
+    uid: 65532
+    gid: 65532
+  - path: /home/nonroot
+    type: directory
+    uid: 65532
+    gid: 65532
+  - path: /tmp
+    type: directory
+    uid: 65532
+    gid: 65532
+    permissions: "01777"
+
+archs:
+  - x86_64
+  - aarch64
+
+annotations:
+  org.opencontainers.image.source: "https://github.com/org/secureforge"
+  org.opencontainers.image.vendor: "SecureForge"
+  org.opencontainers.image.documentation: "https://secureforge.internal/docs/images/go"
+
+security:
+  no-shell: true
+  no-package-manager: true
+  read-only-rootfs: true
+  drop-capabilities:
+    - ALL
+  seccomp-profile: default
+  no-new-privileges: true
+
+compliance:
+  frameworks:
+    - cis-docker-1.6
+    - nist-sp800-190
+  fips-mode: false
+  stig-ready: true
+  sbom: true

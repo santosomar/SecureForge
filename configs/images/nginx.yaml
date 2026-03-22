@@ -1,0 +1,115 @@
+# SecureForge Image Configuration — Nginx Distroless
+apiVersion: secureforge.io/v1
+kind: ImageConfig
+metadata:
+  name: nginx
+  version: "1.26.0"
+  description: "Minimal Nginx distroless image — no shell, no apk, hardened config"
+  maintainer: "security-team@org.com"
+  labels:
+    org.secureforge.variant: "distroless"
+    org.secureforge.category: "web-server"
+    org.secureforge.compliance: "cis,nist,stig"
+    org.secureforge.base: "wolfi-base"
+
+contents:
+  repositories:
+    - name: wolfi
+      url: https://packages.wolfi.dev/os
+      key: https://packages.wolfi.dev/os/wolfi-signing.rsa.pub
+  packages:
+    - nginx
+    - nginx-mod-http-headers-more
+    - nginx-mod-http-lua
+    # C runtime
+    - glibc
+    - libgcc
+    - libstdc++
+    # TLS
+    - openssl
+    - ca-certificates-bundle
+    - tzdata
+
+accounts:
+  groups:
+    - groupname: nginx
+      gid: 101
+    - groupname: nonroot
+      gid: 65532
+  users:
+    - username: nginx
+      uid: 101
+      gid: 101
+      shell: /sbin/nologin
+      home: /var/cache/nginx
+  run-as: 101
+
+entrypoint:
+  command: /usr/sbin/nginx
+  shell: false
+  args:
+    - "-g"
+    - "daemon off;"
+
+environment:
+  PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+paths:
+  - path: /var/cache/nginx
+    type: directory
+    uid: 101
+    gid: 101
+  - path: /var/run
+    type: directory
+    uid: 101
+    gid: 101
+  - path: /var/log/nginx
+    type: directory
+    uid: 101
+    gid: 101
+  - path: /tmp
+    type: directory
+    uid: 101
+    gid: 101
+    permissions: "01777"
+  - path: /etc/nginx/conf.d
+    type: directory
+    uid: 101
+    gid: 101
+
+archs:
+  - x86_64
+  - aarch64
+
+annotations:
+  org.opencontainers.image.source: "https://github.com/org/secureforge"
+  org.opencontainers.image.vendor: "SecureForge"
+  org.opencontainers.image.documentation: "https://secureforge.internal/docs/images/nginx"
+
+security:
+  no-shell: true
+  no-package-manager: true
+  read-only-rootfs: false   # nginx needs to write PID file and temp files
+  drop-capabilities:
+    - ALL
+  add-capabilities:
+    - NET_BIND_SERVICE   # only if binding to ports < 1024
+  seccomp-profile: default
+  no-new-privileges: true
+
+nginx-config:
+  server-tokens: "off"
+  ssl-protocols: "TLSv1.2 TLSv1.3"
+  ssl-ciphers: "ECDHE-RSA-AES256-GCM-SHA384:ECDHE-RSA-AES128-GCM-SHA256"
+  hide-server-header: true
+  client-max-body-size: "10m"
+  keepalive-timeout: 65
+
+compliance:
+  frameworks:
+    - cis-docker-1.6
+    - nist-sp800-190
+    - stig
+  fips-mode: false
+  stig-ready: true
+  sbom: true

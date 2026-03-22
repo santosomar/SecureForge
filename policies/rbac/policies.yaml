@@ -1,0 +1,104 @@
+# SecureForge RBAC — Access Policies and Role Bindings
+apiVersion: secureforge.io/v1
+kind: RBACPolicy
+metadata:
+  name: secureforge-policies
+  description: "Principal-to-role bindings and resource-level policies"
+  version: "1.0.0"
+
+# Role bindings: principal → role
+bindings:
+  # Human principals
+  - role: admin
+    subjects:
+      - kind: User
+        name: "platform-admin@org.com"
+      - kind: User
+        name: "security-lead@org.com"
+
+  - role: image-builder
+    subjects:
+      - kind: User
+        name: "platform-eng@org.com"
+      - kind: Group
+        name: "platform-engineers"
+
+  - role: security-auditor
+    subjects:
+      - kind: User
+        name: "security-auditor@org.com"
+      - kind: Group
+        name: "security-team"
+
+  - role: viewer
+    subjects:
+      - kind: Group
+        name: "developers"
+      - kind: Group
+        name: "devops"
+
+  # CI/CD service accounts
+  - role: ci-system
+    subjects:
+      - kind: ServiceAccount
+        name: "github-actions-secureforge"
+        namespace: "ci"
+      - kind: ServiceAccount
+        name: "tekton-sa-secureforge"
+        namespace: "tekton-pipelines"
+
+  # Kubernetes runtime service accounts (pull only)
+  - role: registry-reader
+    subjects:
+      - kind: ServiceAccount
+        name: "default"
+        namespace: "production"
+      - kind: ServiceAccount
+        name: "default"
+        namespace: "staging"
+
+# Resource-level policies (additional constraints beyond role permissions)
+policies:
+  # Production promotion gate: requires security-auditor sign-off
+  - id: "prod-promotion-gate"
+    description: "Production image promotion requires security-auditor approval"
+    resource-pattern: "registry.internal/secureforge/prod/*"
+    required-roles:
+      - "security-auditor"
+    required-approvals: 1
+    actions:
+      - "image:push"
+      - "image:tag"
+
+  # Base image changes: require admin + security-auditor dual approval
+  - id: "base-image-change"
+    description: "Base image changes require dual admin + auditor approval"
+    resource-pattern: "registry.internal/secureforge/base/*"
+    required-roles:
+      - "admin"
+      - "security-auditor"
+    required-approvals: 2
+    actions:
+      - "image:push"
+      - "image:build"
+
+  # FIPS images: extra controls
+  - id: "fips-image-policy"
+    description: "FIPS images can only be built by admins or certified CI system"
+    resource-pattern: "registry.internal/secureforge/*:*-fips"
+    required-roles:
+      - "admin"
+    actions:
+      - "image:build"
+      - "image:push"
+
+  # Signing keys: admin only
+  - id: "signing-key-policy"
+    description: "Only admins can manage signing keys"
+    resource-pattern: "/keys/*"
+    required-roles:
+      - "admin"
+    actions:
+      - "key:create"
+      - "key:rotate"
+      - "key:delete"

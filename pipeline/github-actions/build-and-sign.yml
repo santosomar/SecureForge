@@ -1,0 +1,414 @@
+name: Build, Sign, Scan, and Push
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'configs/**'
+      - 'cli/**'
+      - '.github/workflows/build-and-sign.yml'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'configs/**'
+      - 'cli/**'
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write       # Required for keyless cosign signing (OIDC)
+  security-events: write # Required for SARIF upload
+
+env:
+  REGISTRY: registry.internal
+  REGISTRY_PREFIX: registry.internal/secureforge
+  PYTHON_VERSION: "3.12"
+
+jobs:
+  # ────────────────────────────────────────────────────────────────────────────
+  # Detect which image configs changed
+  # ────────────────────────────────────────────────────────────────────────────
+  detect-changes:
+    name: Detect changed configs
+    runs-on: ubuntu-latest
+    outputs:
+      configs: ${{ steps.detect.outputs.configs }}
+      has-changes: ${{ steps.detect.outputs.has-changes }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Detect changed image configs
+        id: detect
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            changed=$(git diff --name-only HEAD~1 HEAD -- 'configs/**/*.yaml' | tr '\n' ',')
+          else
+            changed=$(git diff --name-only origin/main HEAD -- 'configs/**/*.yaml' | tr '\n' ',')
+          fi
+          if [ -z "$changed" ]; then
+            # On push to main with no config changes, build all
+            changed=$(find configs -name '*.yaml' | tr '\n' ',' )
+          fi
+          echo "configs=$changed" >> $GITHUB_OUTPUT
+          echo "has-changes=$([ -n "$changed" ] && echo 'true' || echo 'false')" >> $GITHUB_OUTPUT
+          echo "Changed configs: $changed"
+
+  # ────────────────────────────────────────────────────────────────────────────
+  # Build base images
+  # ────────────────────────────────────────────────────────────────────────────
+  build-base:
+    name: Build base images
+    runs-on: ubuntu-latest
+    needs: detect-changes
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    strategy:
+      matrix:
+        config:
+          - configs/base/static.yaml
+          - configs/base/wolfi-base.yaml
+          - configs/base/glibc-base.yaml
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install SecureForge CLI dependencies
+        run: pip install -r cli/requirements.txt
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+        with:
+          platforms: linux/amd64,linux/arm64
+
+      - name: Log in to registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.REGISTRY_USERNAME }}
+          password: ${{ secrets.REGISTRY_PASSWORD }}
+
+      - name: Build base image
+        run: |
+          IMAGE_NAME=$(basename ${{ matrix.config }} .yaml)
+          TAG="${{ env.REGISTRY_PREFIX }}/base/${IMAGE_NAME}:$(date -u +%Y%m%d)-${{ github.sha }}"
+          python3 cli/forge-build.py build \
+            --config ${{ matrix.config }} \
+            --tag "$TAG" \
+            --arch x86_64,aarch64 \
+            --push \
+            --slsa \
+            --output-dir ./build
+          echo "BUILT_TAG=$TAG" >> $GITHUB_ENV
+
+  # ────────────────────────────────────────────────────────────────────────────
+  # Build application images
+  # ────────────────────────────────────────────────────────────────────────────
+  build:
+    name: Build ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    needs: [detect-changes, build-base]
+    if: always() && needs.detect-changes.outputs.has-changes == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: python3
+            config: configs/images/python3.yaml
+          - name: nodejs
+            config: configs/images/nodejs.yaml
+          - name: go
+            config: configs/images/go.yaml
+          - name: java
+            config: configs/images/java.yaml
+          - name: nginx
+            config: configs/images/nginx.yaml
+          - name: redis
+            config: configs/images/redis.yaml
+          - name: postgres
+            config: configs/images/postgres.yaml
+    outputs:
+      image-tag: ${{ steps.build.outputs.image-tag }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r cli/requirements.txt
+
+      - name: Set up QEMU (for multi-arch)
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+        with:
+          platforms: linux/amd64,linux/arm64
+
+      - name: Log in to registry
+        if: github.event_name == 'push'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.REGISTRY_USERNAME }}
+          password: ${{ secrets.REGISTRY_PASSWORD }}
+
+      - name: Build image
+        id: build
+        run: |
+          VERSION=$(grep 'version:' ${{ matrix.config }} | head -1 | awk '{print $2}' | tr -d '"')
+          SHA="${{ github.sha }}"
+          TAG="${{ env.REGISTRY_PREFIX }}/${{ matrix.name }}:${VERSION}"
+          SHA_TAG="${{ env.REGISTRY_PREFIX }}/${{ matrix.name }}:${VERSION}-${SHA::8}"
+          LATEST_TAG="${{ env.REGISTRY_PREFIX }}/${{ matrix.name }}:latest"
+
+          python3 cli/forge-build.py build \
+            --config ${{ matrix.config }} \
+            --tag "$TAG" \
+            --arch x86_64,aarch64 \
+            --sbom \
+            --slsa \
+            --output-dir ./build \
+            ${{ github.event_name == 'push' && '--push' || '' }}
+
+          echo "image-tag=$TAG" >> $GITHUB_OUTPUT
+          echo "IMAGE_TAG=$TAG" >> $GITHUB_ENV
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-artifacts-${{ matrix.name }}
+          path: ./build/
+          retention-days: 30
+
+  # ────────────────────────────────────────────────────────────────────────────
+  # Sign images (keyless via GitHub OIDC)
+  # ────────────────────────────────────────────────────────────────────────────
+  sign:
+    name: Sign ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    strategy:
+      matrix:
+        include:
+          - name: python3
+          - name: nodejs
+          - name: go
+          - name: java
+          - name: nginx
+          - name: redis
+          - name: postgres
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r cli/requirements.txt
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Log in to registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.REGISTRY_USERNAME }}
+          password: ${{ secrets.REGISTRY_PASSWORD }}
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: build-artifacts-${{ matrix.name }}
+          path: ./build/
+
+      - name: Sign image (keyless OIDC)
+        run: |
+          IMAGE_TAG=$(cat ./build/build-report-${{ matrix.name }}.json | python3 -c "import sys,json; print(json.load(sys.stdin)['tag'])" 2>/dev/null || echo "${{ env.REGISTRY_PREFIX }}/${{ matrix.name }}:latest")
+          python3 cli/forge-sign.py sign \
+            --image "$IMAGE_TAG" \
+            --keyless \
+            --annotations "git-sha=${{ github.sha }}" \
+            --annotations "workflow=${{ github.workflow }}"
+
+      - name: Attach SBOM attestation
+        run: |
+          IMAGE_TAG="${{ env.REGISTRY_PREFIX }}/${{ matrix.name }}:latest"
+          SBOM_FILE="./build/${{ matrix.name }}-sbom.spdx.json"
+          if [ -f "$SBOM_FILE" ]; then
+            python3 cli/forge-sign.py attest \
+              --image "$IMAGE_TAG" \
+              --predicate "$SBOM_FILE" \
+              --type spdx \
+              --keyless
+          fi
+
+      - name: Attach SLSA provenance
+        run: |
+          IMAGE_TAG="${{ env.REGISTRY_PREFIX }}/${{ matrix.name }}:latest"
+          PROV_FILE="./build/provenance-${{ matrix.name }}.json"
+          if [ -f "$PROV_FILE" ]; then
+            python3 cli/forge-sign.py attest \
+              --image "$IMAGE_TAG" \
+              --predicate "$PROV_FILE" \
+              --type slsa \
+              --keyless
+          fi
+
+  # ────────────────────────────────────────────────────────────────────────────
+  # CVE + Compliance scan
+  # ────────────────────────────────────────────────────────────────────────────
+  scan:
+    name: Scan ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: python3
+            config: configs/images/python3.yaml
+          - name: nodejs
+            config: configs/images/nodejs.yaml
+          - name: go
+            config: configs/images/go.yaml
+          - name: java
+            config: configs/images/java.yaml
+          - name: nginx
+            config: configs/images/nginx.yaml
+          - name: redis
+            config: configs/images/redis.yaml
+          - name: postgres
+            config: configs/images/postgres.yaml
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r cli/requirements.txt
+
+      - name: Install trivy
+        run: |
+          curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin latest
+
+      - name: Log in to registry
+        if: github.event_name == 'push'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.REGISTRY_USERNAME }}
+          password: ${{ secrets.REGISTRY_PASSWORD }}
+
+      - name: Scan for CVEs
+        run: |
+          IMAGE_TAG="${{ env.REGISTRY_PREFIX }}/${{ matrix.name }}:latest"
+          python3 cli/forge-scan.py \
+            --image "$IMAGE_TAG" \
+            --config ${{ matrix.config }} \
+            --framework cis-docker-1.6,nist-sp800-190 \
+            --output sarif \
+            --report-file scan-results-${{ matrix.name }}.sarif \
+            --fail-on CRITICAL \
+            --verbose
+
+      - name: Upload SARIF to GitHub Security tab
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: scan-results-${{ matrix.name }}.sarif
+          category: "secureforge-${{ matrix.name }}"
+
+      - name: Upload scan reports
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: scan-report-${{ matrix.name }}
+          path: scan-results-${{ matrix.name }}.sarif
+          retention-days: 90
+
+  # ────────────────────────────────────────────────────────────────────────────
+  # Generate changelogs
+  # ────────────────────────────────────────────────────────────────────────────
+  changelog:
+    name: Generate changelogs
+    runs-on: ubuntu-latest
+    needs: [build, sign, scan]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r cli/requirements.txt
+
+      - name: Generate changelogs
+        run: |
+          mkdir -p changelogs
+          for name in python3 nodejs go java nginx redis postgres; do
+            python3 cli/forge-changelog.py \
+              --image "${{ env.REGISTRY_PREFIX }}/$name" \
+              --from previous \
+              --to latest \
+              --format markdown \
+              --output changelogs/$name.md || true
+          done
+
+      - name: Upload changelogs
+        uses: actions/upload-artifact@v4
+        with:
+          name: changelogs
+          path: changelogs/
+          retention-days: 365
+
+  # ────────────────────────────────────────────────────────────────────────────
+  # Pipeline summary
+  # ────────────────────────────────────────────────────────────────────────────
+  summary:
+    name: Pipeline Summary
+    runs-on: ubuntu-latest
+    needs: [build, sign, scan, changelog]
+    if: always()
+    steps:
+      - name: Write job summary
+        run: |
+          echo "# SecureForge Build Pipeline Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Job | Status |" >> $GITHUB_STEP_SUMMARY
+          echo "|---|---|" >> $GITHUB_STEP_SUMMARY
+          echo "| Build | ${{ needs.build.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Sign  | ${{ needs.sign.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Scan  | ${{ needs.scan.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Changelog | ${{ needs.changelog.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "Commit: \`${{ github.sha }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "Workflow: ${{ github.workflow }}" >> $GITHUB_STEP_SUMMARY

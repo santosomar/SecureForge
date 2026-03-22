@@ -1,0 +1,138 @@
+# SecureForge Compliance Framework — NIST SP 800-190 Application Container Security Guide
+apiVersion: secureforge.io/v1
+kind: ComplianceFramework
+metadata:
+  name: nist-sp800-190
+  version: "1.0"
+  description: "NIST SP 800-190 Application Container Security Guide — Image controls"
+  source: "https://csrc.nist.gov/publications/detail/sp/800-190/final"
+  last-updated: "2024-01-01"
+
+controls:
+  - id: "3.1.1"
+    title: "Image vulnerabilities — countermeasure: Vulnerability scanning"
+    description: >
+      Organizations should implement tools and processes that provide visibility
+      into the vulnerabilities present within each container image, and establish
+      processes for rapidly remediating vulnerabilities.
+    severity: critical
+    check: cve_scan_passed
+    automated: true
+    remediation: >
+      Run: forge-scan.py --image <ref> --fail-on HIGH
+      Configure nightly-rebuild.yml to automatically rebuild on new CVEs.
+    nist-control: "SP800-190 Section 3.1.1"
+    nist-800-53-mapping:
+      - "RA-5 (Vulnerability Monitoring and Scanning)"
+      - "SI-2 (Flaw Remediation)"
+
+  - id: "3.1.2"
+    title: "Image configuration defects — countermeasure: Hardened configs"
+    description: >
+      Images should be created from hardened configurations that enforce
+      least privilege, remove unnecessary software, and apply secure defaults.
+    severity: high
+    check: no_shell
+    automated: true
+    remediation: >
+      Use SecureForge distroless base images. Set no-shell: true,
+      no-package-manager: true in the security section.
+    nist-control: "SP800-190 Section 3.1.2"
+    nist-800-53-mapping:
+      - "CM-6 (Configuration Settings)"
+      - "CM-7 (Least Functionality)"
+
+  - id: "3.1.3"
+    title: "Embedded malware — countermeasure: Use trusted image sources"
+    description: >
+      Organizations should use images from trusted sources only, ideally
+      building their own minimal images from known-good base images.
+    severity: critical
+    check: trusted_base_image
+    automated: true
+    remediation: >
+      Build all images from SecureForge base images. Sign with cosign.
+      Enable signature verification at the registry level.
+    nist-control: "SP800-190 Section 3.1.3"
+    nist-800-53-mapping:
+      - "SI-3 (Malicious Code Protection)"
+      - "SI-7 (Software Integrity)"
+
+  - id: "3.1.4"
+    title: "Embedded clear-text secrets — countermeasure: Secrets management"
+    description: >
+      Secrets such as passwords, tokens, API keys, and certificates should
+      never be embedded in container images.
+    severity: critical
+    check: no_embedded_secrets
+    automated: true
+    remediation: >
+      Use runtime secret injection. Mount secrets as files via Kubernetes Secrets,
+      HashiCorp Vault Agent, or AWS Secrets Manager. Never use ENV for secrets.
+    nist-control: "SP800-190 Section 3.1.4"
+    nist-800-53-mapping:
+      - "IA-5 (Authenticator Management)"
+      - "SC-28 (Protection of Information at Rest)"
+
+  - id: "3.1.5"
+    title: "Use of untrusted images — countermeasure: Image signing & verification"
+    description: >
+      Organizations should require that all images used in their environment
+      are signed by a trusted party and verified before use.
+    severity: high
+    check: trusted_base_image
+    automated: true
+    remediation: >
+      Implement cosign signature verification at the registry level.
+      Use forge-sign.py verify before pulling any image to production.
+    nist-control: "SP800-190 Section 3.1.5"
+    nist-800-53-mapping:
+      - "SA-12 (Supply Chain Protection)"
+      - "SI-7 (Software, Firmware, and Information Integrity)"
+
+  - id: "3.4.1"
+    title: "Container runtime configuration — non-root user"
+    description: >
+      Containers should run as non-root users by default. Running as root
+      inside a container provides broader host access if the container escapes.
+    severity: high
+    check: run_as_nonroot
+    automated: true
+    remediation: >
+      Set run-as: 65532 in the accounts section of your SecureForge config.
+      Add USER 65532 to your application Dockerfile.
+    nist-control: "SP800-190 Section 3.4.1"
+    nist-800-53-mapping:
+      - "AC-6 (Least Privilege)"
+
+  - id: "3.4.2"
+    title: "Container runtime configuration — read-only filesystem"
+    description: >
+      Container filesystems should be mounted read-only where possible to
+      prevent tampering with image contents at runtime.
+    severity: high
+    check: read_only_rootfs
+    automated: true
+    remediation: >
+      Set read-only-rootfs: true in the security section.
+      Mount writable volumes only for directories that require writes (/tmp, /data).
+    nist-control: "SP800-190 Section 3.4.2"
+    nist-800-53-mapping:
+      - "AC-3 (Access Enforcement)"
+      - "SC-28 (Protection of Information at Rest)"
+
+  - id: "3.4.3"
+    title: "Container runtime configuration — dropped capabilities"
+    description: >
+      All Linux capabilities not required for the application should be
+      dropped from the container.
+    severity: high
+    check: capabilities_dropped
+    automated: true
+    remediation: >
+      Set drop-capabilities: [ALL] in the security section.
+      Add back only specific capabilities your application requires.
+    nist-control: "SP800-190 Section 3.4.3"
+    nist-800-53-mapping:
+      - "AC-6 (Least Privilege)"
+      - "CM-7 (Least Functionality)"

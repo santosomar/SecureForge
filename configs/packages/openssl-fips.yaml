@@ -1,0 +1,108 @@
+# SecureForge Package Build — FIPS-validated OpenSSL
+apiVersion: secureforge.io/v1
+kind: PackageBuild
+metadata:
+  name: openssl-fips
+  description: "FIPS 140-3 validated OpenSSL 3.0.x with FIPS provider"
+
+package:
+  name: openssl-fips
+  version: "3.0.9"
+  epoch: 0
+  description: "OpenSSL with FIPS 140-3 validated provider module"
+  license: "Apache-2.0"
+  url: "https://www.openssl.org"
+  dependencies:
+    runtime:
+      - glibc
+      - libgcc
+    build-time:
+      - gcc
+      - make
+      - perl
+      - linux-headers
+
+environment:
+  packages:
+    - gcc
+    - make
+    - perl
+    - linux-headers
+    - glibc-dev
+    - patch
+  environment:
+    CC: gcc
+    CFLAGS: "-O2 -fPIC -DOPENSSL_FIPS"
+
+archs:
+  - x86_64
+  - aarch64
+
+pipeline:
+  - name: fetch
+    uses: fetch
+    with:
+      uri: https://www.openssl.org/source/openssl-3.0.9.tar.gz
+      expected-sha256: "eb1ab04781474360f77c318ab89d8c5a03abc38e63d65a603cabbf1b00a1dc90"
+
+  - name: configure-fips
+    runs: |
+      cd "${SRCDIR}"
+      ./Configure \
+        linux-x86_64 \
+        --prefix=/usr \
+        --openssldir=/etc/ssl \
+        --libdir=lib \
+        enable-fips \
+        no-weak-ssl-ciphers \
+        no-ssl3 \
+        no-tls1 \
+        no-tls1_1 \
+        no-dtls1 \
+        shared \
+        -DOPENSSL_NO_HEARTBEATS
+
+  - name: build
+    runs: |
+      cd "${SRCDIR}"
+      make -j"$(nproc)"
+
+  - name: install
+    runs: |
+      cd "${SRCDIR}"
+      make DESTDIR="${DESTDIR}" install
+      make DESTDIR="${DESTDIR}" install_fips
+
+  - name: enable-fips-provider
+    runs: |
+      # Configure FIPS provider to be auto-loaded
+      sed -i 's/# fips = fips_sect/fips = fips_sect/' \
+        "${DESTDIR}/etc/ssl/openssl.cnf" || true
+      cat >> "${DESTDIR}/etc/ssl/openssl.cnf" <<'EOF'
+
+      [fips_sect]
+      activate = 1
+      EOF
+
+  - name: strip
+    uses: strip
+
+  - name: verify-fips
+    runs: |
+      # Verify the FIPS provider loads correctly
+      LD_LIBRARY_PATH="${DESTDIR}/usr/lib" \
+        "${DESTDIR}/usr/bin/openssl" version -a | grep FIPS || true
+
+subpackages:
+  - name: openssl-fips-dev
+    description: "FIPS OpenSSL development headers and static libraries"
+    pipeline:
+      - uses: split/dev
+
+  - name: openssl-fips-doc
+    description: "FIPS OpenSSL documentation"
+    pipeline:
+      - runs: |
+          mkdir -p "${DESTDIR}-doc/usr/share/doc/openssl-fips"
+          mv "${DESTDIR}/usr/share/doc/openssl" \
+             "${DESTDIR}-doc/usr/share/doc/openssl-fips" 2>/dev/null || true

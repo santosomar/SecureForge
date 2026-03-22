@@ -1,0 +1,133 @@
+# SecureForge RBAC — Governance Controls
+apiVersion: secureforge.io/v1
+kind: GovernanceConfig
+metadata:
+  name: secureforge-governance
+  description: "Governance controls, separation of duties, and approval workflows"
+  version: "1.0.0"
+
+# Separation of duties constraints
+separation-of-duties:
+  - id: "sod-build-sign"
+    description: "No single user may both build AND sign production images"
+    constraint: "build_principal != sign_principal"
+    applies-to:
+      - resource-pattern: "registry.internal/secureforge/prod/*"
+    enforcement: "hard"   # hard = block, soft = warn
+
+  - id: "sod-audit-build"
+    description: "Security auditors cannot build images (and vice versa)"
+    constraint: "role:security-auditor XOR role:image-builder"
+    enforcement: "hard"
+
+  - id: "sod-admin-operations"
+    description: "Admin actions on production require peer review"
+    constraint: "admin-action requires peer-admin-approval"
+    applies-to:
+      - resource-pattern: "registry.internal/secureforge/*"
+      - action-pattern: "image:delete"
+    enforcement: "hard"
+
+# Approval workflows
+approval-workflows:
+  - id: "staging-to-prod"
+    name: "Staging to Production Promotion"
+    description: "Promote image from staging to production registry"
+    steps:
+      - step: 1
+        name: "CVE scan gate"
+        check: "zero-critical-high-cves"
+        automated: true
+        on-fail: "block"
+
+      - step: 2
+        name: "Compliance gate"
+        check: "all-frameworks-passing"
+        automated: true
+        on-fail: "block"
+
+      - step: 3
+        name: "Security auditor approval"
+        check: "manual-review"
+        required-role: "security-auditor"
+        required-approvals: 1
+        timeout-hours: 48
+        on-timeout: "block"
+
+      - step: 4
+        name: "SBOM verification"
+        check: "sbom-attestation-present"
+        automated: true
+        on-fail: "block"
+
+      - step: 5
+        name: "Signature verification"
+        check: "cosign-signature-valid"
+        automated: true
+        on-fail: "block"
+
+  - id: "base-image-update"
+    name: "Base Image Update"
+    steps:
+      - step: 1
+        name: "Automated CVE scan"
+        automated: true
+
+      - step: 2
+        name: "Security lead approval"
+        required-role: "admin"
+        required-approvals: 1
+
+      - step: 3
+        name: "Security auditor approval"
+        required-role: "security-auditor"
+        required-approvals: 1
+
+# Retention and audit policies
+retention:
+  audit-logs:
+    retention-days: 365
+    immutable: true
+    storage: "s3://secureforge-audit-logs"
+
+  sbom-artifacts:
+    retention-days: 730   # 2 years
+    storage: "oci-registry"
+
+  changelogs:
+    retention-days: 730
+    storage: "oci-registry"
+
+  scan-reports:
+    retention-days: 180
+    storage: "s3://secureforge-scan-reports"
+
+# Alert rules
+alerts:
+  - id: "critical-cve-detected"
+    condition: "cve.severity == CRITICAL"
+    channels:
+      - type: slack
+        webhook: "${SLACK_WEBHOOK_SECURITY}"
+      - type: pagerduty
+        escalation-policy: "secureforge-p1"
+
+  - id: "signature-verification-failed"
+    condition: "signature.valid == false"
+    channels:
+      - type: slack
+        webhook: "${SLACK_WEBHOOK_SECURITY}"
+      - type: email
+        to: "security-team@org.com"
+
+  - id: "rbac-policy-violation"
+    condition: "rbac.result == DENY AND rbac.severity == high"
+    channels:
+      - type: slack
+        webhook: "${SLACK_WEBHOOK_SECURITY}"
+
+  - id: "image-not-rebuilt-within-30-days"
+    condition: "image.age_days > 30"
+    channels:
+      - type: slack
+        webhook: "${SLACK_WEBHOOK_PLATFORM}"

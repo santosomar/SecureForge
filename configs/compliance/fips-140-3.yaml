@@ -1,0 +1,122 @@
+# SecureForge Compliance Framework — FIPS 140-3 Cryptographic Requirements
+apiVersion: secureforge.io/v1
+kind: ComplianceFramework
+metadata:
+  name: fips-140-3
+  version: "2019"
+  description: "FIPS 140-3 Security Requirements for Cryptographic Modules — container image controls"
+  source: "https://csrc.nist.gov/publications/detail/fips/140/3/final"
+  last-updated: "2024-01-01"
+
+controls:
+  - id: "FIPS-1"
+    title: "Use FIPS 140-3 validated cryptographic module"
+    description: >
+      All cryptographic operations must use a FIPS 140-3 validated module.
+      OpenSSL 3.0+ with FIPS provider satisfies this requirement.
+    severity: critical
+    check: fips_openssl
+    automated: true
+    remediation: >
+      Use the openssl-fips package from SecureForge:
+        packages: [openssl-fips]
+        compliance.fips-mode: true
+      Verify: openssl version -a | grep FIPS
+    nist-800-53:
+      - "SC-13 (Cryptographic Protection)"
+      - "IA-7 (Cryptographic Module Authentication)"
+
+  - id: "FIPS-2"
+    title: "Enforce TLS 1.2 minimum"
+    description: >
+      Only TLS 1.2 and TLS 1.3 are permitted. TLS 1.0, 1.1, and SSL
+      must be explicitly disabled.
+    severity: critical
+    check: tls_version
+    automated: true
+    remediation: >
+      Set in environment:
+        TLS_MIN_VERSION: TLSv1.2
+      Configure OpenSSL:
+        MinProtocol = TLSv1.2
+        MaxProtocol = TLSv1.3
+    nist-800-53:
+      - "SC-8 (Transmission Confidentiality and Integrity)"
+      - "SC-23 (Session Authenticity)"
+
+  - id: "FIPS-3"
+    title: "Approved symmetric cipher suites only"
+    description: >
+      Only FIPS-approved symmetric cipher suites may be used.
+      Approved: AES-128-GCM, AES-256-GCM, AES-128-CBC, AES-256-CBC.
+      Prohibited: DES, 3DES, RC4, RC2.
+    severity: critical
+    check: approved_hashes
+    automated: false
+    remediation: >
+      Configure TLS cipher string:
+        ECDHE-RSA-AES256-GCM-SHA384:ECDHE-RSA-AES128-GCM-SHA256:
+        ECDHE-RSA-AES256-SHA384:ECDHE-RSA-AES128-SHA256
+    nist-800-53:
+      - "SC-13"
+
+  - id: "FIPS-4"
+    title: "Approved hash algorithms"
+    description: >
+      Only SHA-256, SHA-384, SHA-512, and SHA-3 variants are FIPS-approved.
+      MD5, SHA-1, and MD4 are prohibited for security functions.
+    severity: critical
+    check: approved_hashes
+    automated: true
+    remediation: >
+      Remove all uses of MD5 and SHA-1 for security purposes.
+      Acceptable for non-security use cases (checksums) only.
+    nist-800-53:
+      - "SC-13"
+
+  - id: "FIPS-5"
+    title: "Approved asymmetric key sizes"
+    description: >
+      RSA keys must be >= 2048 bits (3072+ recommended).
+      ECDSA keys must use P-256, P-384, or P-521 curves.
+      DH parameters must be >= 2048 bits.
+    severity: high
+    check: trusted_base_image
+    automated: false
+    remediation: >
+      Generate RSA keys: openssl genrsa 3072
+      Generate EC keys: openssl ecparam -name prime256v1 -genkey
+      Generate DH params: openssl dhparam 3072
+    nist-800-53:
+      - "SC-12 (Cryptographic Key Establishment and Management)"
+
+  - id: "FIPS-6"
+    title: "Approved random bit generator"
+    description: >
+      Applications must use an approved DRBG (Deterministic Random Bit Generator).
+      /dev/urandom and RDRAND are acceptable entropy sources.
+    severity: high
+    check: trusted_base_image
+    automated: false
+    remediation: >
+      Configure Java: -Djava.security.egd=file:/dev/./urandom
+      Configure OpenSSL: use FIPS provider which includes SP 800-90A DRBG
+    nist-800-53:
+      - "SC-13"
+
+  - id: "FIPS-7"
+    title: "FIPS provider auto-loaded and enforced"
+    description: >
+      The FIPS provider must be configured to load automatically and enforce
+      FIPS mode such that non-FIPS operations fail.
+    severity: critical
+    check: fips_openssl
+    automated: true
+    remediation: >
+      Configure /etc/ssl/openssl.cnf:
+        [fips_sect]
+        activate = 1
+      Set environment: OPENSSL_FORCE_FIPS_MODE=1
+    nist-800-53:
+      - "SC-13"
+      - "CM-7"

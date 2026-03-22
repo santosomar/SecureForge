@@ -1,0 +1,81 @@
+# SecureForge Base Image Configuration — static
+# Equivalent to chainguard/static: absolutely minimal, scratch-based
+# No OS packages, no shell, no libc — for statically linked binaries only
+apiVersion: secureforge.io/v1
+kind: ImageConfig
+metadata:
+  name: static
+  version: "20260322"
+  description: "Minimal static binary base — no shell, no libc, no package manager"
+  maintainer: "security-team@org.com"
+  labels:
+    org.secureforge.variant: "distroless"
+    org.secureforge.tier: "base"
+    org.secureforge.compliance: "cis,nist,fips"
+
+contents:
+  repositories:
+    - name: wolfi
+      url: https://packages.wolfi.dev/os
+      key: https://packages.wolfi.dev/os/wolfi-signing.rsa.pub
+  packages:
+    - ca-certificates-bundle
+    - tzdata
+
+accounts:
+  groups:
+    - groupname: nonroot
+      gid: 65532
+  users:
+    - username: nonroot
+      uid: 65532
+      gid: 65532
+      shell: /sbin/nologin
+      home: /home/nonroot
+  run-as: 65532
+
+entrypoint:
+  shell: false
+  # Consumers override this with their own binary
+
+environment:
+  PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+  SSL_CERT_FILE: /etc/ssl/certs/ca-certificates.crt
+
+paths:
+  - path: /tmp
+    type: directory
+    uid: 65532
+    gid: 65532
+    permissions: "01777"
+  - path: /home/nonroot
+    type: directory
+    uid: 65532
+    gid: 65532
+
+archs:
+  - x86_64
+  - aarch64
+
+annotations:
+  org.opencontainers.image.source: "https://github.com/org/secureforge"
+  org.opencontainers.image.vendor: "SecureForge"
+  org.opencontainers.image.licenses: "Apache-2.0"
+  org.opencontainers.image.documentation: "https://secureforge.internal/docs/base/static"
+
+security:
+  no-shell: true
+  no-package-manager: true
+  read-only-rootfs: true
+  drop-capabilities:
+    - ALL
+  seccomp-profile: default
+  no-new-privileges: true
+
+compliance:
+  frameworks:
+    - cis-docker-1.6
+    - nist-sp800-190
+    - stig
+  fips-mode: false
+  stig-ready: true

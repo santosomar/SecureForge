@@ -1,0 +1,299 @@
+name: Nightly CVE-Triggered Rebuild
+
+on:
+  schedule:
+    # Run at 02:00 UTC every night
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      force-rebuild:
+        description: 'Force rebuild all images regardless of CVE status'
+        required: false
+        default: 'false'
+        type: boolean
+
+permissions:
+  contents: write
+  packages: write
+  id-token: write
+  security-events: write
+  issues: write
+
+env:
+  REGISTRY: registry.internal
+  REGISTRY_PREFIX: registry.internal/secureforge
+  PYTHON_VERSION: "3.12"
+
+jobs:
+  # ────────────────────────────────────────────────────────────────────────────
+  # Check for new CVEs in each image
+  # ────────────────────────────────────────────────────────────────────────────
+  cve-check:
+    name: CVE check — ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: python3
+            config: configs/images/python3.yaml
+          - name: nodejs
+            config: configs/images/nodejs.yaml
+          - name: go
+            config: configs/images/go.yaml
+          - name: java
+            config: configs/images/java.yaml
+          - name: nginx
+            config: configs/images/nginx.yaml
+          - name: redis
+            config: configs/images/redis.yaml
+          - name: postgres
+            config: configs/images/postgres.yaml
+    outputs:
+      needs-rebuild-python3: ${{ steps.check.outputs.needs-rebuild }}
+      needs-rebuild-nodejs: ${{ steps.check.outputs.needs-rebuild }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r cli/requirements.txt
+
+      - name: Install trivy
+        run: |
+          curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin latest
+
+      - name: Log in to registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.REGISTRY_USERNAME }}
+          password: ${{ secrets.REGISTRY_PASSWORD }}
+
+      - name: Scan existing image for new CVEs
+        id: check
+        run: |
+          IMAGE_TAG="${{ env.REGISTRY_PREFIX }}/${{ matrix.name }}:latest"
+
+          # Pull the latest built image
+          docker pull "$IMAGE_TAG" 2>/dev/null || echo "Image not found, will build fresh"
+
+          # Run CVE scan and capture exit code
+          python3 cli/forge-scan.py \
+            --image "$IMAGE_TAG" \
+            --config ${{ matrix.config }} \
+            --output json \
+            --report-file cve-check-${{ matrix.name }}.json \
+            --fail-on HIGH \
+            2>&1 | tee scan-output.txt
+
+          SCAN_EXIT=$?
+          CRITICAL=$(python3 -c "
+          import json
+          try:
+            d = json.load(open('cve-check-${{ matrix.name }}.json'))
+            print(d.get('summary', {}).get('cve', {}).get('by_severity', {}).get('CRITICAL', 0))
+          except: print(0)
+          ")
+          HIGH=$(python3 -c "
+          import json
+          try:
+            d = json.load(open('cve-check-${{ matrix.name }}.json'))
+            print(d.get('summary', {}).get('cve', {}).get('by_severity', {}).get('HIGH', 0))
+          except: print(0)
+          ")
+
+          echo "CRITICAL CVEs: $CRITICAL"
+          echo "HIGH CVEs: $HIGH"
+
+          NEEDS_REBUILD="false"
+          if [ "$CRITICAL" -gt 0 ] || [ "$HIGH" -gt 0 ]; then
+            NEEDS_REBUILD="true"
+            echo "::warning::${{ matrix.name }} has $CRITICAL CRITICAL and $HIGH HIGH CVEs — rebuild needed"
+          fi
+
+          if [ "${{ inputs.force-rebuild }}" = "true" ]; then
+            NEEDS_REBUILD="true"
+            echo "Force rebuild requested"
+          fi
+
+          echo "needs-rebuild=$NEEDS_REBUILD" >> $GITHUB_OUTPUT
+          echo "critical-count=$CRITICAL" >> $GITHUB_OUTPUT
+          echo "high-count=$HIGH" >> $GITHUB_OUTPUT
+
+      - name: Upload CVE check results
+        uses: actions/upload-artifact@v4
+        with:
+          name: cve-check-${{ matrix.name }}
+          path: cve-check-${{ matrix.name }}.json
+          retention-days: 30
+
+  # ────────────────────────────────────────────────────────────────────────────
+  # Rebuild images with CVEs
+  # ────────────────────────────────────────────────────────────────────────────
+  rebuild:
+    name: Rebuild ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    needs: cve-check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: python3
+            config: configs/images/python3.yaml
+          - name: nodejs
+            config: configs/images/nodejs.yaml
+          - name: go
+            config: configs/images/go.yaml
+          - name: java
+            config: configs/images/java.yaml
+          - name: nginx
+            config: configs/images/nginx.yaml
+          - name: redis
+            config: configs/images/redis.yaml
+          - name: postgres
+            config: configs/images/postgres.yaml
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r cli/requirements.txt
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+        with:
+          platforms: linux/amd64,linux/arm64
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Log in to registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.REGISTRY_USERNAME }}
+          password: ${{ secrets.REGISTRY_PASSWORD }}
+
+      - name: Rebuild image with latest packages
+        run: |
+          NIGHTLY_TAG="${{ env.REGISTRY_PREFIX }}/${{ matrix.name }}:nightly-$(date -u +%Y%m%d)"
+          LATEST_TAG="${{ env.REGISTRY_PREFIX }}/${{ matrix.name }}:latest"
+
+          echo "Rebuilding ${{ matrix.name }} with latest packages..."
+          python3 cli/forge-build.py build \
+            --config ${{ matrix.config }} \
+            --tag "$NIGHTLY_TAG" \
+            --arch x86_64,aarch64 \
+            --push \
+            --sbom \
+            --slsa \
+            --output-dir ./build
+
+          # Also update latest tag
+          docker tag "$NIGHTLY_TAG" "$LATEST_TAG" || true
+          docker push "$LATEST_TAG" || true
+
+          echo "NIGHTLY_TAG=$NIGHTLY_TAG" >> $GITHUB_ENV
+          echo "LATEST_TAG=$LATEST_TAG" >> $GITHUB_ENV
+
+      - name: Sign rebuilt image
+        run: |
+          python3 cli/forge-sign.py sign \
+            --image "$NIGHTLY_TAG" \
+            --keyless \
+            --annotations "rebuild-reason=nightly-cve-check" \
+            --annotations "rebuild-date=$(date -u +%Y-%m-%d)"
+
+      - name: Verify no new critical CVEs after rebuild
+        run: |
+          python3 cli/forge-scan.py \
+            --image "$NIGHTLY_TAG" \
+            --config ${{ matrix.config }} \
+            --output table \
+            --fail-on CRITICAL
+        env:
+          NIGHTLY_TAG: ${{ env.NIGHTLY_TAG }}
+
+      - name: Generate post-rebuild changelog
+        run: |
+          python3 cli/forge-changelog.py \
+            --image "${{ env.REGISTRY_PREFIX }}/${{ matrix.name }}" \
+            --from "latest" \
+            --to "nightly-$(date -u +%Y%m%d)" \
+            --format markdown \
+            --cve-highlights \
+            --output rebuild-changelog-${{ matrix.name }}.md || true
+
+      - name: Upload rebuild artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-rebuild-${{ matrix.name }}
+          path: |
+            ./build/
+            rebuild-changelog-${{ matrix.name }}.md
+          retention-days: 90
+
+  # ────────────────────────────────────────────────────────────────────────────
+  # Create GitHub issue if critical CVEs remain after rebuild
+  # ────────────────────────────────────────────────────────────────────────────
+  notify-on-failure:
+    name: Notify on CVE rebuild failure
+    runs-on: ubuntu-latest
+    needs: rebuild
+    if: failure()
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create GitHub issue for failed rebuild
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const title = `[SecureForge] Critical CVEs remain after nightly rebuild — ${new Date().toISOString().split('T')[0]}`;
+            const body = `## Nightly Rebuild Failed
+
+            One or more SecureForge images still contain CRITICAL CVEs after the nightly rebuild.
+
+            **Workflow run:** ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+            **Date:** ${new Date().toISOString()}
+
+            ### Action Required
+
+            1. Review the scan reports in the workflow artifacts
+            2. Check if upstream packages have available fixes
+            3. If no fixes are available, evaluate risk and document exception
+            4. Update the affected image config and trigger a manual rebuild
+
+            /cc @security-team`;
+
+            await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title,
+              body,
+              labels: ['security', 'critical', 'secureforge']
+            });
+
+      - name: Send Slack notification
+        if: env.SLACK_WEBHOOK_SECURITY != ''
+        run: |
+          curl -X POST ${{ secrets.SLACK_WEBHOOK_SECURITY }} \
+            -H 'Content-type: application/json' \
+            --data '{
+              "text": ":rotating_light: SecureForge nightly rebuild failed — critical CVEs may remain. <${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View workflow>"
+            }'

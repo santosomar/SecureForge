@@ -1,0 +1,122 @@
+# SecureForge Compliance Framework — DISA STIG Container Platform
+apiVersion: secureforge.io/v1
+kind: ComplianceFramework
+metadata:
+  name: stig-container
+  version: "V1R2"
+  description: "DISA STIG for Container Platforms — image-level controls"
+  source: "https://public.cyber.mil/stigs/downloads/"
+  classification: "UNCLASSIFIED"
+  last-updated: "2024-01-01"
+
+controls:
+  - id: "CNTR-K8-000010"
+    title: "Kubernetes must use RBAC and limit privileges to only those required"
+    description: >
+      Kubernetes must use Role-Based Access Control (RBAC) to limit privileges
+      for container workloads.
+    severity: high
+    check: run_as_nonroot
+    automated: true
+    remediation: >
+      Configure Kubernetes RBAC. Use SecureForge nonroot user (UID 65532).
+      Ensure PodSecurityContext.runAsNonRoot: true in workload manifests.
+    stig-id: "CNTR-K8-000010"
+    nist-800-53:
+      - "AC-6"
+      - "AC-2"
+
+  - id: "CNTR-K8-000100"
+    title: "Kubernetes must use FIPS-approved cryptographic algorithms"
+    description: >
+      Applications in the container must use FIPS 140-2/3 approved
+      cryptographic algorithms for all cryptographic operations.
+    severity: high
+    check: fips_openssl
+    automated: true
+    remediation: >
+      Use openssl-fips package. Enable FIPS mode in SecureForge config:
+      compliance.fips-mode: true. Use SecureForge fips-140-3 framework.
+    stig-id: "CNTR-K8-000100"
+    nist-800-53:
+      - "IA-7"
+      - "SC-13"
+
+  - id: "CNTR-K8-000200"
+    title: "The container platform must use DoD-approved PKI certificates"
+    description: >
+      All certificates used for authentication and TLS must be from
+      a DoD-approved PKI or internal CA.
+    severity: medium
+    check: trusted_base_image
+    automated: false
+    remediation: >
+      Configure enterprise CA bundle in SecureForge base image.
+      Use ca-certificates package with DoD/enterprise CA additions.
+    stig-id: "CNTR-K8-000200"
+    nist-800-53:
+      - "SC-17"
+      - "IA-5"
+
+  - id: "CNTR-K8-000300"
+    title: "Container images must not run as root"
+    description: >
+      Containers must not be run as the root user or with elevated privileges.
+    severity: high
+    check: run_as_nonroot
+    automated: true
+    remediation: >
+      Ensure image config sets run-as: 65532. Kubernetes PodSecurityContext
+      should include runAsNonRoot: true and runAsUser: 65532.
+    stig-id: "CNTR-K8-000300"
+    nist-800-53:
+      - "AC-6"
+
+  - id: "CNTR-K8-000400"
+    title: "Container images must have signatures verified"
+    description: >
+      All container images deployed must have a valid digital signature
+      that has been verified by an authorized signature verification system.
+    severity: high
+    check: trusted_base_image
+    automated: true
+    remediation: >
+      Enable cosign signature verification. Run:
+      forge-sign.py verify --image <ref> --key /keys/cosign.pub
+    stig-id: "CNTR-K8-000400"
+    nist-800-53:
+      - "SI-7"
+      - "CM-5"
+
+  - id: "CNTR-K8-000500"
+    title: "The container platform must have an image vulnerability scanning solution"
+    description: >
+      A vulnerability scanning solution must be in place and regularly
+      scanning all container images.
+    severity: high
+    check: cve_scan_passed
+    automated: true
+    remediation: >
+      Enable forge-scan.py in CI/CD pipeline. Configure nightly CVE scanning.
+      Images with CRITICAL CVEs must be rebuilt within 24 hours.
+    stig-id: "CNTR-K8-000500"
+    nist-800-53:
+      - "RA-5"
+      - "SI-2"
+
+  - id: "CNTR-K8-000600"
+    title: "Audit logs must be generated for container lifecycle events"
+    description: >
+      All container build, push, sign, and deployment events must be
+      logged for audit purposes.
+    severity: medium
+    check: trusted_base_image
+    automated: false
+    remediation: >
+      Use forge-changelog.py to generate audit changelogs.
+      Ensure forge-rbac.py audit logging is enabled.
+      Forward all SecureForge audit logs to SIEM.
+    stig-id: "CNTR-K8-000600"
+    nist-800-53:
+      - "AU-12"
+      - "AU-3"

@@ -1,0 +1,1 @@
+{"id": "10cbcce5-b3ab-4962-93dd-96d7bb686aad", "timestamp": "2026-03-22T08:00:23.474076Z", "principal": "platform-admin@org.com", "action": "image:build", "resource": "*", "result": "ALLOW", "reason": "Allowed: role 'admin' has wildcard permission", "metadata": {}}

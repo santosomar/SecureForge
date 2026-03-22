@@ -1,0 +1,94 @@
+# SecureForge Signing Policy
+apiVersion: secureforge.io/v1
+kind: SigningPolicy
+metadata:
+  name: secureforge-signing
+  description: "Image signing requirements and key management policy"
+  version: "1.0.0"
+
+# Signing requirements by image tier
+requirements:
+  production:
+    must-sign: true
+    signing-method: "key-based"   # or "keyless"
+    key-ref: "/keys/cosign-prod.key"
+    public-key-ref: "/keys/cosign-prod.pub"
+    rekor-log: true
+    sbom-attestation: true
+    slsa-provenance: true
+    min-slsa-level: 2
+
+  staging:
+    must-sign: true
+    signing-method: "keyless"
+    keyless-oidc-issuer: "https://token.actions.githubusercontent.com"
+    rekor-log: true
+    sbom-attestation: true
+    slsa-provenance: false
+
+  development:
+    must-sign: false
+    signing-method: "keyless"
+    rekor-log: false
+    sbom-attestation: false
+
+# Key management
+keys:
+  - id: "cosign-prod-2026"
+    purpose: "Production image signing"
+    type: "ecdsa-p256"
+    storage: "hsm"   # Hardware Security Module
+    hsm-slot: "0x01"
+    rotation-schedule: "annually"
+    created: "2026-01-01"
+    expires: "2027-01-01"
+    public-key-distribution:
+      - "https://secureforge.internal/keys/cosign-prod.pub"
+      - "/keys/cosign-prod.pub"
+
+  - id: "cosign-staging-2026"
+    purpose: "Staging image signing"
+    type: "ecdsa-p256"
+    storage: "encrypted-file"
+    key-path: "/keys/cosign-staging.key"
+    rotation-schedule: "quarterly"
+    created: "2026-01-01"
+    expires: "2026-07-01"
+
+# Attestation types required
+attestations:
+  - type: "spdx"
+    uri: "https://spdx.dev/Document"
+    required-for: ["production", "staging"]
+
+  - type: "cyclonedx"
+    uri: "https://cyclonedx.org/bom"
+    required-for: ["production"]
+
+  - type: "slsa"
+    uri: "https://slsa.dev/provenance/v0.2"
+    required-for: ["production"]
+
+  - type: "vuln"
+    uri: "https://cosign.sigstore.dev/attestation/vuln/v1"
+    required-for: ["production"]
+
+# Rekor configuration
+transparency-log:
+  url: "https://rekor.sigstore.dev"
+  mirror: "https://rekor.internal.org"
+  always-log: true
+  verify-on-push: true
+
+# Signature verification policy
+verification:
+  trusted-keys:
+    - id: "cosign-prod-2026"
+      public-key: "/keys/cosign-prod.pub"
+    - id: "cosign-staging-2026"
+      public-key: "/keys/cosign-staging.pub"
+  trusted-oidc-issuers:
+    - "https://token.actions.githubusercontent.com"
+    - "https://accounts.google.com"
+  require-rekor-entry: true
+  require-sbom-attestation: true

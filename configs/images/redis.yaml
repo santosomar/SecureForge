@@ -1,0 +1,102 @@
+# SecureForge Image Configuration — Redis Distroless
+apiVersion: secureforge.io/v1
+kind: ImageConfig
+metadata:
+  name: redis
+  version: "7.2.4"
+  description: "Minimal Redis 7.2 distroless image — no shell, authenticated by default"
+  maintainer: "security-team@org.com"
+  labels:
+    org.secureforge.variant: "distroless"
+    org.secureforge.category: "data-store"
+    org.secureforge.compliance: "cis,nist"
+    org.secureforge.base: "wolfi-base"
+
+contents:
+  repositories:
+    - name: wolfi
+      url: https://packages.wolfi.dev/os
+      key: https://packages.wolfi.dev/os/wolfi-signing.rsa.pub
+  packages:
+    - redis
+    - redis-utils
+    # C runtime
+    - glibc
+    - libgcc
+    - libstdc++
+    # TLS support
+    - openssl
+    - ca-certificates-bundle
+    - tzdata
+
+accounts:
+  groups:
+    - groupname: redis
+      gid: 999
+  users:
+    - username: redis
+      uid: 999
+      gid: 999
+      shell: /sbin/nologin
+      home: /data
+  run-as: 999
+
+entrypoint:
+  command: /usr/bin/redis-server
+  shell: false
+  args:
+    - "/etc/redis/redis.conf"
+
+environment:
+  PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+paths:
+  - path: /data
+    type: directory
+    uid: 999
+    gid: 999
+  - path: /etc/redis
+    type: directory
+    uid: 999
+    gid: 999
+  - path: /tmp
+    type: directory
+    uid: 999
+    gid: 999
+
+archs:
+  - x86_64
+  - aarch64
+
+annotations:
+  org.opencontainers.image.source: "https://github.com/org/secureforge"
+  org.opencontainers.image.vendor: "SecureForge"
+  org.opencontainers.image.documentation: "https://secureforge.internal/docs/images/redis"
+
+security:
+  no-shell: true
+  no-package-manager: true
+  read-only-rootfs: false   # Redis writes AOF/RDB files
+  drop-capabilities:
+    - ALL
+  seccomp-profile: default
+  no-new-privileges: true
+
+redis-config:
+  bind: "127.0.0.1"
+  protected-mode: "yes"
+  requirepass: "${REDIS_PASSWORD}"   # Set via environment at runtime
+  tls-port: 6380
+  tls-cert-file: /etc/redis/tls/server.crt
+  tls-key-file: /etc/redis/tls/server.key
+  tls-ca-cert-file: /etc/ssl/certs/ca-certificates.crt
+  maxmemory-policy: allkeys-lru
+  save: "900 1 300 10 60 10000"
+
+compliance:
+  frameworks:
+    - cis-docker-1.6
+    - nist-sp800-190
+  fips-mode: false
+  stig-ready: true
+  sbom: true

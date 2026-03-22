@@ -1,0 +1,100 @@
+# SecureForge Base Image Configuration — glibc-base
+# glibc runtime base with full dynamic linking support
+# Suitable for compiled applications that link against system glibc
+apiVersion: secureforge.io/v1
+kind: ImageConfig
+metadata:
+  name: glibc-base
+  version: "2.39-r5"
+  description: "glibc runtime base — dynamic linking, no shell, no package manager"
+  maintainer: "security-team@org.com"
+  labels:
+    org.secureforge.variant: "distroless"
+    org.secureforge.tier: "base"
+    org.secureforge.os: "wolfi"
+    org.secureforge.compliance: "cis,nist"
+
+contents:
+  repositories:
+    - name: wolfi
+      url: https://packages.wolfi.dev/os
+      key: https://packages.wolfi.dev/os/wolfi-signing.rsa.pub
+  packages:
+    # Full glibc suite
+    - glibc
+    - glibc-locale-posix
+    - glibc-iconv
+    # C++ runtime
+    - libgcc
+    - libstdc++
+    # Dynamic linker extras
+    - ld-linux
+    # Crypto
+    - openssl
+    - ca-certificates-bundle
+    # Time
+    - tzdata
+    # NSS (name service switch)
+    - libnss
+    - libnspr
+
+accounts:
+  groups:
+    - groupname: nonroot
+      gid: 65532
+  users:
+    - username: nonroot
+      uid: 65532
+      gid: 65532
+      shell: /sbin/nologin
+      home: /home/nonroot
+  run-as: 65532
+
+entrypoint:
+  shell: false
+
+environment:
+  PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+  LANG: C.UTF-8
+  LC_ALL: C.UTF-8
+  SSL_CERT_FILE: /etc/ssl/certs/ca-certificates.crt
+
+paths:
+  - path: /tmp
+    type: directory
+    uid: 65532
+    gid: 65532
+    permissions: "01777"
+  - path: /home/nonroot
+    type: directory
+    uid: 65532
+    gid: 65532
+  - path: /lib
+    type: directory
+  - path: /lib64
+    type: directory
+
+archs:
+  - x86_64
+  - aarch64
+
+annotations:
+  org.opencontainers.image.source: "https://github.com/org/secureforge"
+  org.opencontainers.image.vendor: "SecureForge"
+  org.opencontainers.image.documentation: "https://secureforge.internal/docs/base/glibc-base"
+
+security:
+  no-shell: true
+  no-package-manager: true
+  read-only-rootfs: true
+  drop-capabilities:
+    - ALL
+  seccomp-profile: default
+  no-new-privileges: true
+
+compliance:
+  frameworks:
+    - cis-docker-1.6
+    - nist-sp800-190
+  fips-mode: false
+  stig-ready: true

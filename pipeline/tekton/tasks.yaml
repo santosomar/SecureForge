@@ -1,0 +1,405 @@
+---
+# ─────────────────────────────────────────────────────────────────────────────
+# Task: secureforge-build
+# ─────────────────────────────────────────────────────────────────────────────
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: secureforge-build
+  namespace: secureforge
+spec:
+  description: Build a distroless OCI image from a SecureForge ImageConfig YAML
+  params:
+    - name: image-config
+      type: string
+    - name: image-name
+      type: string
+    - name: registry-prefix
+      type: string
+    - name: archs
+      type: string
+      default: "x86_64,aarch64"
+    - name: git-sha
+      type: string
+      default: "unknown"
+    - name: variant
+      type: string
+      default: "distroless"
+
+  workspaces:
+    - name: source
+    - name: output
+    - name: registry-credentials
+
+  results:
+    - name: image-tag
+      description: Full image tag that was built
+    - name: image-digest
+      description: SHA256 digest of built image
+    - name: provenance-file
+      description: Path to SLSA provenance JSON
+
+  steps:
+    - name: setup-credentials
+      image: alpine/git:latest
+      script: |
+        #!/bin/sh
+        cp $(workspaces.registry-credentials.path)/.dockerconfigjson /kaniko/.docker/config.json 2>/dev/null || true
+
+    - name: build
+      image: secureforge/forge-build:latest
+      env:
+        - name: GIT_SHA
+          value: $(params.git-sha)
+      script: |
+        #!/bin/bash
+        set -euo pipefail
+
+        VERSION=$(grep 'version:' $(workspaces.source.path)/$(params.image-config) | head -1 | awk '{print $2}' | tr -d '"')
+        IMAGE_TAG="$(params.registry-prefix)/$(params.image-name):${VERSION}"
+        SHA_TAG="$(params.registry-prefix)/$(params.image-name):${VERSION}-${GIT_SHA:0:8}"
+
+        python3 /cli/forge-build.py build \
+          --config "$(workspaces.source.path)/$(params.image-config)" \
+          --tag "$IMAGE_TAG" \
+          --arch "$(params.archs)" \
+          --variant "$(params.variant)" \
+          --sbom \
+          --slsa \
+          --push \
+          --output-dir "$(workspaces.output.path)/build" \
+          --verbose
+
+        echo -n "$IMAGE_TAG" > $(results.image-tag.path)
+        echo -n "$(workspaces.output.path)/build/provenance-$(params.image-name).json" > $(results.provenance-file.path)
+
+---
+# ─────────────────────────────────────────────────────────────────────────────
+# Task: secureforge-sbom
+# ─────────────────────────────────────────────────────────────────────────────
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: secureforge-sbom
+  namespace: secureforge
+spec:
+  description: Generate SPDX and CycloneDX SBOMs for an OCI image
+  params:
+    - name: image-ref
+      type: string
+    - name: formats
+      type: string
+      default: "spdx-json,cyclonedx-json"
+
+  workspaces:
+    - name: output
+    - name: registry-credentials
+
+  results:
+    - name: sbom-path
+      description: Path to the generated SPDX SBOM
+
+  steps:
+    - name: generate-sbom
+      image: secureforge/forge-sbom:latest
+      script: |
+        #!/bin/bash
+        set -euo pipefail
+        OUTDIR="$(workspaces.output.path)/sboms"
+        mkdir -p "$OUTDIR"
+        IMAGE_NAME=$(echo "$(params.image-ref)" | sed 's|.*/||' | cut -d: -f1)
+
+        for fmt in $(echo "$(params.formats)" | tr ',' ' '); do
+          case "$fmt" in
+            spdx-json)      EXT="spdx.json" ;;
+            cyclonedx-json) EXT="cdx.json" ;;
+            *)              EXT="${fmt}.json" ;;
+          esac
+          python3 /cli/forge-sbom.py \
+            --image "$(params.image-ref)" \
+            --format "$fmt" \
+            --output "$OUTDIR/${IMAGE_NAME}.${EXT}"
+        done
+
+        echo -n "$OUTDIR/${IMAGE_NAME}.spdx.json" > $(results.sbom-path.path)
+
+---
+# ─────────────────────────────────────────────────────────────────────────────
+# Task: secureforge-sign
+# ─────────────────────────────────────────────────────────────────────────────
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: secureforge-sign
+  namespace: secureforge
+spec:
+  description: Sign image and attach SBOM + SLSA attestations using cosign
+  params:
+    - name: image-ref
+      type: string
+    - name: signing-method
+      type: string
+      default: "keyless"
+    - name: sbom-file
+      type: string
+      default: ""
+    - name: provenance-file
+      type: string
+      default: ""
+
+  workspaces:
+    - name: output
+    - name: cosign-keys
+      optional: true
+    - name: registry-credentials
+
+  steps:
+    - name: sign-image
+      image: secureforge/forge-sign:latest
+      env:
+        - name: COSIGN_EXPERIMENTAL
+          value: "1"
+      script: |
+        #!/bin/bash
+        set -euo pipefail
+
+        SIGN_FLAGS=""
+        if [ "$(params.signing-method)" = "keyless" ]; then
+          SIGN_FLAGS="--keyless"
+        elif [ -f "$(workspaces.cosign-keys.path)/cosign.key" ]; then
+          SIGN_FLAGS="--key $(workspaces.cosign-keys.path)/cosign.key"
+        fi
+
+        python3 /cli/forge-sign.py sign \
+          --image "$(params.image-ref)" \
+          $SIGN_FLAGS \
+          --annotations "signed-by=secureforge-tekton" \
+          --annotations "signed-at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+    - name: attest-sbom
+      image: secureforge/forge-sign:latest
+      env:
+        - name: COSIGN_EXPERIMENTAL
+          value: "1"
+      script: |
+        #!/bin/bash
+        set -euo pipefail
+        SBOM_FILE="$(params.sbom-file)"
+        if [ -z "$SBOM_FILE" ] || [ ! -f "$SBOM_FILE" ]; then
+          echo "No SBOM file provided — skipping attestation"
+          exit 0
+        fi
+
+        python3 /cli/forge-sign.py attest \
+          --image "$(params.image-ref)" \
+          --predicate "$SBOM_FILE" \
+          --type spdx \
+          --keyless
+
+    - name: attest-slsa
+      image: secureforge/forge-sign:latest
+      env:
+        - name: COSIGN_EXPERIMENTAL
+          value: "1"
+      script: |
+        #!/bin/bash
+        PROV_FILE="$(params.provenance-file)"
+        if [ -z "$PROV_FILE" ] || [ ! -f "$PROV_FILE" ]; then
+          echo "No provenance file — skipping SLSA attestation"
+          exit 0
+        fi
+        python3 /cli/forge-sign.py attest \
+          --image "$(params.image-ref)" \
+          --predicate "$PROV_FILE" \
+          --type slsa \
+          --keyless
+
+---
+# ─────────────────────────────────────────────────────────────────────────────
+# Task: secureforge-scan
+# ─────────────────────────────────────────────────────────────────────────────
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: secureforge-scan
+  namespace: secureforge
+spec:
+  description: CVE and compliance scan for a SecureForge image
+  params:
+    - name: image-ref
+      type: string
+    - name: image-config
+      type: string
+      default: ""
+    - name: frameworks
+      type: string
+      default: "cis-docker-1.6,nist-sp800-190"
+    - name: fail-on-severity
+      type: string
+      default: "CRITICAL"
+
+  workspaces:
+    - name: source
+    - name: output
+    - name: registry-credentials
+
+  results:
+    - name: report-file
+      description: Path to JSON scan report
+    - name: cve-count-critical
+      description: Number of CRITICAL CVEs found
+
+  steps:
+    - name: scan
+      image: secureforge/forge-scan:latest
+      script: |
+        #!/bin/bash
+        set -euo pipefail
+        OUTDIR="$(workspaces.output.path)/reports"
+        mkdir -p "$OUTDIR"
+        IMAGE_NAME=$(echo "$(params.image-ref)" | sed 's|.*/||' | cut -d: -f1)
+        REPORT_FILE="$OUTDIR/${IMAGE_NAME}-scan.json"
+        CONFIG_FLAG=""
+        if [ -n "$(params.image-config)" ] && \
+           [ -f "$(workspaces.source.path)/$(params.image-config)" ]; then
+          CONFIG_FLAG="--config $(workspaces.source.path)/$(params.image-config)"
+        fi
+
+        python3 /cli/forge-scan.py \
+          --image "$(params.image-ref)" \
+          $CONFIG_FLAG \
+          --framework "$(params.frameworks)" \
+          --output json \
+          --report-file "$REPORT_FILE" \
+          --fail-on "$(params.fail-on-severity)"
+
+        echo -n "$REPORT_FILE" > $(results.report-file.path)
+        python3 -c "
+        import json, sys
+        d = json.load(open('$REPORT_FILE'))
+        print(d.get('summary',{}).get('cve',{}).get('by_severity',{}).get('CRITICAL',0), end='')
+        " > $(results.cve-count-critical.path) || echo -n "0" > $(results.cve-count-critical.path)
+
+---
+# ─────────────────────────────────────────────────────────────────────────────
+# Task: secureforge-gate
+# ─────────────────────────────────────────────────────────────────────────────
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: secureforge-gate
+  namespace: secureforge
+spec:
+  description: Compliance gate — evaluates all checks and makes go/no-go decision
+  params:
+    - name: image-ref
+      type: string
+    - name: scan-report
+      type: string
+    - name: require-signature
+      type: string
+      default: "true"
+    - name: require-sbom
+      type: string
+      default: "true"
+    - name: max-critical-cves
+      type: string
+      default: "0"
+    - name: max-high-cves
+      type: string
+      default: "0"
+
+  workspaces:
+    - name: output
+
+  results:
+    - name: gate-status
+      description: PASS or FAIL
+
+  steps:
+    - name: evaluate-gate
+      image: python:3.12-slim
+      script: |
+        #!/usr/bin/env python3
+        import json
+        import sys
+
+        failures = []
+        report_file = "$(params.scan-report)"
+        max_critical = int("$(params.max-critical-cves)")
+        max_high = int("$(params.max-high-cves)")
+
+        try:
+          with open(report_file) as f:
+            report = json.load(f)
+
+          cve_by_sev = report.get("summary", {}).get("cve", {}).get("by_severity", {})
+          critical = cve_by_sev.get("CRITICAL", 0)
+          high = cve_by_sev.get("HIGH", 0)
+
+          if critical > max_critical:
+            failures.append(f"CRITICAL CVEs: {critical} (max allowed: {max_critical})")
+          if high > max_high:
+            failures.append(f"HIGH CVEs: {high} (max allowed: {max_high})")
+
+          comp = report.get("summary", {}).get("compliance", {})
+          if comp.get("failed", 0) > 0:
+            failures.append(f"Compliance failures: {comp['failed']}")
+        except Exception as e:
+          failures.append(f"Failed to read scan report: {e}")
+
+        if failures:
+          print("GATE: FAIL")
+          for f in failures:
+            print(f"  - {f}")
+          with open("$(results.gate-status.path)", "w") as f:
+            f.write("FAIL")
+          sys.exit(1)
+        else:
+          print("GATE: PASS — all checks passed")
+          with open("$(results.gate-status.path)", "w") as f:
+            f.write("PASS")
+
+---
+# ─────────────────────────────────────────────────────────────────────────────
+# Task: secureforge-changelog
+# ─────────────────────────────────────────────────────────────────────────────
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: secureforge-changelog
+  namespace: secureforge
+spec:
+  description: Generate changelog comparing image versions
+  params:
+    - name: image-name
+      type: string
+    - name: registry-prefix
+      type: string
+    - name: to-tag
+      type: string
+      default: "latest"
+    - name: from-tag
+      type: string
+      default: "previous"
+
+  workspaces:
+    - name: source
+    - name: output
+    - name: registry-credentials
+
+  steps:
+    - name: generate-changelog
+      image: secureforge/forge-changelog:latest
+      script: |
+        #!/bin/bash
+        set -euo pipefail
+        OUTDIR="$(workspaces.output.path)/changelogs"
+        mkdir -p "$OUTDIR"
+
+        python3 /cli/forge-changelog.py \
+          --image "$(params.registry-prefix)/$(params.image-name)" \
+          --from "$(params.from-tag)" \
+          --to "$(params.to-tag)" \
+          --format markdown \
+          --output "$OUTDIR/$(params.image-name)-changelog.md" || true

@@ -1,0 +1,90 @@
+# SecureForge RBAC — Role Definitions
+apiVersion: secureforge.io/v1
+kind: RBACPolicy
+metadata:
+  name: secureforge-roles
+  description: "SecureForge role definitions with permission grants"
+  version: "1.0.0"
+
+roles:
+  - name: admin
+    description: "Full administrative access to all SecureForge operations"
+    permissions:
+      - "*"
+    notes: >
+      Admins can perform all operations including role management, signing key
+      management, and base image updates. Requires 2-person authorization for
+      base image changes.
+
+  - name: image-builder
+    description: "Builds, tags, and pushes images; generates SBOMs"
+    permissions:
+      - "image:build"
+      - "image:push"
+      - "image:tag"
+      - "image:pull"
+      - "image:inspect"
+      - "sbom:generate"
+      - "sbom:view"
+      - "package:build"
+      - "package:sign"
+      - "changelog:create"
+    notes: >
+      Image builders can build and push to the non-production registry only.
+      Promotion to production requires security-auditor sign-off.
+
+  - name: security-auditor
+    description: "Read-only security reviewer — scans, compliance, SBOMs, changelogs"
+    permissions:
+      - "image:pull"
+      - "image:inspect"
+      - "image:scan"
+      - "compliance:audit"
+      - "compliance:report"
+      - "sbom:view"
+      - "sbom:verify"
+      - "changelog:view"
+      - "rbac:audit"
+      - "signing:verify"
+    notes: >
+      Security auditors cannot build or push images. They can view all scan
+      results, SBOMs, changelogs, and audit logs. They provide sign-off for
+      production promotion.
+
+  - name: viewer
+    description: "Read-only access to images and SBOMs"
+    permissions:
+      - "image:pull"
+      - "image:inspect"
+      - "sbom:view"
+    notes: >
+      Viewers are typically developers who need to pull and inspect images
+      but have no build or security privileges.
+
+  - name: ci-system
+    description: "CI/CD automation account — builds, signs, scans, and pushes"
+    permissions:
+      - "image:build"
+      - "image:push"
+      - "image:tag"
+      - "image:pull"
+      - "image:inspect"
+      - "image:scan"
+      - "image:sign"
+      - "sbom:generate"
+      - "sbom:view"
+      - "sbom:attach"
+      - "package:build"
+      - "changelog:create"
+      - "compliance:audit"
+    notes: >
+      Used by GitHub Actions and Tekton service accounts. Keyless signing
+      via OIDC. Cannot manage roles or policies.
+
+  - name: registry-reader
+    description: "Minimal read access for runtime image pulling"
+    permissions:
+      - "image:pull"
+    notes: >
+      Used by Kubernetes service accounts and deployment systems for pulling
+      images from the registry. Cannot inspect metadata or view SBOMs.

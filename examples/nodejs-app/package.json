@@ -1,0 +1,17 @@
+{
+  "name": "secureforge-nodejs-example",
+  "version": "1.0.0",
+  "description": "SecureForge example Node.js Express application",
+  "main": "app.js",
+  "scripts": {
+    "start": "node app.js",
+    "test": "node -e \"require('./app.js'); console.log('Module loads OK');\""
+  },
+  "dependencies": {
+    "express": "^4.19.2"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "license": "Apache-2.0"
+}

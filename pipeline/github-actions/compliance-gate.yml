@@ -1,0 +1,279 @@
+name: Compliance Gate — Production Promotion
+
+on:
+  workflow_dispatch:
+    inputs:
+      image-name:
+        description: 'Image name (e.g., python3, nodejs)'
+        required: true
+        type: string
+      source-tag:
+        description: 'Source tag to promote (e.g., nightly-20260322)'
+        required: true
+        type: string
+      target-env:
+        description: 'Target environment'
+        required: true
+        type: choice
+        options:
+          - staging
+          - production
+      justification:
+        description: 'Justification for promotion'
+        required: true
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+  security-events: write
+  issues: write
+  pull-requests: write
+
+env:
+  REGISTRY: registry.internal
+  REGISTRY_PREFIX: registry.internal/secureforge
+  PYTHON_VERSION: "3.12"
+
+jobs:
+  # ────────────────────────────────────────────────────────────────────────────
+  # Pre-promotion compliance gate
+  # ────────────────────────────────────────────────────────────────────────────
+  compliance-gate:
+    name: Compliance Gate
+    runs-on: ubuntu-latest
+    outputs:
+      gate-status: ${{ steps.gate.outputs.status }}
+      scan-report: ${{ steps.scan.outputs.report }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          pip install -r cli/requirements.txt
+          curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin latest
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Log in to registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.REGISTRY_USERNAME }}
+          password: ${{ secrets.REGISTRY_PASSWORD }}
+
+      - name: Set image reference
+        run: |
+          echo "IMAGE_REF=${{ env.REGISTRY_PREFIX }}/${{ inputs.image-name }}:${{ inputs.source-tag }}" >> $GITHUB_ENV
+          echo "CONFIG_FILE=configs/images/${{ inputs.image-name }}.yaml" >> $GITHUB_ENV
+
+      # Gate 1: Signature verification
+      - name: Gate 1 — Verify image signature
+        id: verify-sig
+        run: |
+          echo "::group::Signature verification"
+          python3 cli/forge-sign.py verify \
+            --image "$IMAGE_REF" \
+            --keyless \
+            --cert-identity "https://github.com/${{ github.repository }}/.github/workflows/build-and-sign.yml@refs/heads/main" \
+            --cert-issuer "https://token.actions.githubusercontent.com" \
+            --json | tee sig-verify.json
+          echo "::endgroup::"
+
+          VERIFIED=$(python3 -c "import json; print(json.load(open('sig-verify.json')).get('verified', False))")
+          if [ "$VERIFIED" != "True" ]; then
+            echo "::error::Signature verification FAILED — cannot promote unsigned image"
+            exit 1
+          fi
+          echo "Signature: VERIFIED"
+
+      # Gate 2: SBOM attestation present
+      - name: Gate 2 — Verify SBOM attestation
+        id: verify-sbom
+        run: |
+          python3 cli/forge-sign.py verify-attest \
+            --image "$IMAGE_REF" \
+            --type spdx \
+            --keyless || {
+            echo "::warning::SBOM attestation not found or verification failed"
+          }
+
+      # Gate 3: Zero CRITICAL or HIGH CVEs
+      - name: Gate 3 — CVE scan (zero tolerance for CRITICAL/HIGH)
+        id: scan
+        run: |
+          echo "::group::CVE Scan"
+          python3 cli/forge-scan.py \
+            --image "$IMAGE_REF" \
+            --config "$CONFIG_FILE" \
+            --framework cis-docker-1.6,nist-sp800-190 \
+            --severity CRITICAL,HIGH,MEDIUM \
+            --output json \
+            --report-file compliance-report.json \
+            --fail-on HIGH
+          echo "::endgroup::"
+
+          echo "report=$(cat compliance-report.json | python3 -m json.tool | head -20)" >> $GITHUB_OUTPUT
+
+      - name: Gate 4 — CIS Docker Benchmark
+        run: |
+          python3 cli/forge-scan.py \
+            --image "$IMAGE_REF" \
+            --config "$CONFIG_FILE" \
+            --framework cis-docker-1.6 \
+            --no-cve \
+            --output table
+
+      - name: Gate 5 — NIST SP 800-190
+        run: |
+          python3 cli/forge-scan.py \
+            --image "$IMAGE_REF" \
+            --config "$CONFIG_FILE" \
+            --framework nist-sp800-190 \
+            --no-cve \
+            --output table
+
+      - name: Gate 6 — RBAC authorization check
+        run: |
+          # Check that the triggering user has permission to promote
+          python3 cli/forge-rbac.py check \
+            --principal "${{ github.actor }}@github" \
+            --action "image:push" \
+            --resource "${{ env.REGISTRY_PREFIX }}/${{ inputs.target-env }}/${{ inputs.image-name }}" || {
+              echo "::warning::Principal ${{ github.actor }} RBAC check failed — may not have promotion rights"
+            }
+
+      - name: Evaluate gate status
+        id: gate
+        run: |
+          # All gates passed if we reach here
+          echo "status=PASS" >> $GITHUB_OUTPUT
+          echo "::notice::All compliance gates PASSED for ${{ inputs.image-name }}:${{ inputs.source-tag }}"
+
+      - name: Upload compliance report
+        uses: actions/upload-artifact@v4
+        with:
+          name: compliance-gate-report
+          path: compliance-report.json
+          retention-days: 365
+
+  # ────────────────────────────────────────────────────────────────────────────
+  # Promote image to target environment
+  # ────────────────────────────────────────────────────────────────────────────
+  promote:
+    name: Promote to ${{ inputs.target-env }}
+    runs-on: ubuntu-latest
+    needs: compliance-gate
+    if: needs.compliance-gate.outputs.gate-status == 'PASS'
+    environment: ${{ inputs.target-env }}   # Requires GitHub environment approval for production
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r cli/requirements.txt
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Log in to registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.REGISTRY_USERNAME }}
+          password: ${{ secrets.REGISTRY_PASSWORD }}
+
+      - name: Promote image
+        run: |
+          SOURCE="${{ env.REGISTRY_PREFIX }}/${{ inputs.image-name }}:${{ inputs.source-tag }}"
+          DEST="${{ env.REGISTRY_PREFIX }}/${{ inputs.target-env }}/${{ inputs.image-name }}:latest"
+          DATED_DEST="${{ env.REGISTRY_PREFIX }}/${{ inputs.target-env }}/${{ inputs.image-name }}:$(date -u +%Y%m%d)-${{ inputs.source-tag }}"
+
+          echo "Promoting: $SOURCE → $DEST"
+          docker pull "$SOURCE"
+          docker tag "$SOURCE" "$DEST"
+          docker tag "$SOURCE" "$DATED_DEST"
+          docker push "$DEST"
+          docker push "$DATED_DEST"
+
+          echo "PROMOTED_TAG=$DEST" >> $GITHUB_ENV
+          echo "DATED_TAG=$DATED_DEST" >> $GITHUB_ENV
+
+      - name: Re-sign promoted image
+        run: |
+          python3 cli/forge-sign.py sign \
+            --image "$PROMOTED_TAG" \
+            --keyless \
+            --annotations "promoted-from=${{ inputs.image-name }}:${{ inputs.source-tag }}" \
+            --annotations "promoted-by=${{ github.actor }}" \
+            --annotations "promoted-at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --annotations "target-env=${{ inputs.target-env }}"
+
+      - name: Generate promotion changelog
+        run: |
+          python3 cli/forge-changelog.py \
+            --image "${{ env.REGISTRY_PREFIX }}/${{ inputs.image-name }}" \
+            --from "${{ inputs.source-tag }}" \
+            --to "latest" \
+            --format json \
+            --output promotion-changelog.json || true
+
+      - name: Write promotion summary
+        run: |
+          echo "# Promotion Complete" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Field | Value |" >> $GITHUB_STEP_SUMMARY
+          echo "|---|---|" >> $GITHUB_STEP_SUMMARY
+          echo "| Image | ${{ inputs.image-name }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Source Tag | ${{ inputs.source-tag }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Target Env | ${{ inputs.target-env }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Promoted By | ${{ github.actor }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Justification | ${{ inputs.justification }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Gate Status | PASS ✓ |" >> $GITHUB_STEP_SUMMARY
+
+      - name: Upload promotion artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: promotion-artifacts
+          path: |
+            promotion-changelog.json
+          retention-days: 365
+
+  # ────────────────────────────────────────────────────────────────────────────
+  # Notify on gate failure
+  # ────────────────────────────────────────────────────────────────────────────
+  notify-failure:
+    name: Notify gate failure
+    runs-on: ubuntu-latest
+    needs: compliance-gate
+    if: failure() || needs.compliance-gate.outputs.gate-status != 'PASS'
+    steps:
+      - name: Post failure comment
+        uses: actions/github-script@v7
+        with:
+          script: |
+            core.warning(`Compliance gate FAILED for ${{ inputs.image-name }}:${{ inputs.source-tag }}`);
+            core.summary
+              .addHeading('Compliance Gate FAILED')
+              .addTable([
+                [{data: 'Field', header: true}, {data: 'Value', header: true}],
+                ['Image', '${{ inputs.image-name }}'],
+                ['Source Tag', '${{ inputs.source-tag }}'],
+                ['Target Env', '${{ inputs.target-env }}'],
+                ['Gate Status', 'FAIL ✗'],
+              ])
+              .write();

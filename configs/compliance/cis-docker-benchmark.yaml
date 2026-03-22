@@ -1,0 +1,169 @@
+# SecureForge Compliance Framework — CIS Docker Benchmark v1.6.0
+apiVersion: secureforge.io/v1
+kind: ComplianceFramework
+metadata:
+  name: cis-docker-benchmark
+  version: "1.6.0"
+  description: "CIS Docker Benchmark v1.6.0 — Image-level controls (Section 4)"
+  source: "https://www.cisecurity.org/benchmark/docker"
+  last-updated: "2024-01-01"
+
+controls:
+  - id: "4.1"
+    title: "Ensure a user for the container has been created"
+    description: >
+      It is good practice to run the container as a non-root user where possible.
+      Running containers as root is a security risk.
+    severity: high
+    check: run_as_nonroot
+    automated: true
+    remediation: >
+      Add 'USER nonroot' to your Dockerfile or set 'run-as: 65532' in your
+      SecureForge image config accounts section.
+    references:
+      - "https://docs.docker.com/engine/reference/builder/#user"
+    cis-control: "4.1"
+    nist-mapping: "AC-6 (Least Privilege)"
+
+  - id: "4.2"
+    title: "Ensure that containers use only trusted base images"
+    description: >
+      Ensure that images are sourced from a trusted registry and verified
+      against a known-good signature.
+    severity: critical
+    check: trusted_base_image
+    automated: true
+    remediation: >
+      Use SecureForge base images from your internal registry, signed and
+      verified with cosign. Run: forge-sign.py verify --image <ref>
+    references:
+      - "https://docs.sigstore.dev/cosign/verify/"
+    cis-control: "4.2"
+    nist-mapping: "SI-7 (Software, Firmware, and Information Integrity)"
+
+  - id: "4.3"
+    title: "Ensure unnecessary packages are not installed in the container"
+    description: >
+      Do not install unnecessary packages in the container. Bloated images
+      increase the attack surface.
+    severity: medium
+    check: no_package_manager
+    automated: true
+    remediation: >
+      Use distroless base images. Set 'no-package-manager: true' in the
+      security section of your SecureForge config.
+    cis-control: "4.3"
+    nist-mapping: "CM-7 (Least Functionality)"
+
+  - id: "4.4"
+    title: "Ensure images are scanned and rebuilt to include security patches"
+    description: >
+      Images must be regularly rebuilt to include latest security patches.
+      Nightly rebuild pipeline should be enabled.
+    severity: high
+    check: cve_scan_passed
+    automated: true
+    remediation: >
+      Enable nightly-rebuild.yml GitHub Actions workflow. Run CVE scan:
+      forge-scan.py --image <ref> --fail-on HIGH
+    cis-control: "4.4"
+    nist-mapping: "SI-2 (Flaw Remediation)"
+
+  - id: "4.5"
+    title: "Ensure Content trust for Docker is Enabled"
+    description: >
+      Content trust provides the ability to use digital signatures for data
+      sent to and received from remote Docker registries.
+    severity: high
+    check: trusted_base_image
+    automated: true
+    remediation: >
+      Enable cosign signing: forge-sign.py sign --image <ref> --keyless
+      Verify: forge-sign.py verify --image <ref>
+    cis-control: "4.5"
+    nist-mapping: "SI-7 (Integrity Verification)"
+
+  - id: "4.6"
+    title: "Ensure HEALTHCHECK instructions have been added to container images"
+    description: >
+      A health check command provides a way for Docker to determine if the
+      container application is still running and healthy.
+    severity: medium
+    check: has_healthcheck
+    automated: true
+    remediation: >
+      Add HEALTHCHECK instruction to your multi-stage Dockerfile.
+      Note: SecureForge distroless images do not include curl/wget.
+      Use a custom binary health check or TCP probe.
+    cis-control: "4.6"
+    nist-mapping: "SI-6 (Security Function Verification)"
+
+  - id: "4.7"
+    title: "Ensure update instructions are not used alone in the Dockerfile"
+    description: >
+      Do not use 'RUN apt-get update' without a corresponding package install.
+      This causes caching issues and may result in stale packages.
+    severity: low
+    check: no_standalone_update
+    automated: false
+    remediation: >
+      SecureForge builds use a single APK install step — this control is
+      satisfied by design.
+    cis-control: "4.7"
+    nist-mapping: "CM-6 (Configuration Settings)"
+
+  - id: "4.8"
+    title: "Ensure setuid and setgid permissions are removed"
+    description: >
+      Removing setuid and setgid permissions from executables prevents privilege
+      escalation attacks within the container.
+    severity: high
+    check: no_setuid_setgid
+    automated: false
+    remediation: >
+      Add to Dockerfile: RUN find / -perm /6000 -type f -exec chmod a-s {} \;
+      SecureForge distroless images strip setuid by default.
+    cis-control: "4.8"
+    nist-mapping: "AC-6"
+
+  - id: "4.9"
+    title: "Ensure COPY is used instead of ADD in Dockerfiles"
+    description: >
+      ADD can introduce security risks by automatically extracting archives.
+      Use COPY for all file additions.
+    severity: low
+    check: no_add_instruction
+    automated: false
+    remediation: >
+      Replace ADD with COPY in your application Dockerfile.
+      SecureForge-generated Dockerfiles use COPY exclusively.
+    cis-control: "4.9"
+    nist-mapping: "CM-6"
+
+  - id: "4.10"
+    title: "Ensure secrets are not stored in Dockerfiles"
+    description: >
+      Do not store any secrets, credentials, API keys, or passwords in Dockerfiles
+      or image layers.
+    severity: critical
+    check: no_embedded_secrets
+    automated: true
+    remediation: >
+      Remove all secrets from Dockerfiles. Use runtime secret injection via
+      Kubernetes Secrets, Vault, or AWS Secrets Manager.
+    cis-control: "4.10"
+    nist-mapping: "IA-5 (Authenticator Management)"
+
+  - id: "4.11"
+    title: "Ensure only verified packages are installed"
+    description: >
+      All packages installed in images must be from verified sources with
+      signature verification enabled.
+    severity: high
+    check: trusted_base_image
+    automated: true
+    remediation: >
+      SecureForge verifies all package signatures from the Wolfi APK repository.
+      Ensure repository signing keys are configured in your image config.
+    cis-control: "4.11"
+    nist-mapping: "SI-7"

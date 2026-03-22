@@ -1,0 +1,126 @@
+# SecureForge Image Configuration — PostgreSQL Distroless
+apiVersion: secureforge.io/v1
+kind: ImageConfig
+metadata:
+  name: postgres
+  version: "16.2"
+  description: "Minimal PostgreSQL 16 distroless image — no shell, TLS by default, SCRAM-SHA-256 auth"
+  maintainer: "security-team@org.com"
+  labels:
+    org.secureforge.variant: "distroless"
+    org.secureforge.category: "data-store"
+    org.secureforge.compliance: "cis,nist,stig"
+    org.secureforge.base: "glibc-base"
+
+contents:
+  repositories:
+    - name: wolfi
+      url: https://packages.wolfi.dev/os
+      key: https://packages.wolfi.dev/os/wolfi-signing.rsa.pub
+  packages:
+    # PostgreSQL server and client
+    - postgresql-16
+    - postgresql-16-client
+    - postgresql-16-base
+    # Required libraries
+    - glibc
+    - glibc-locale-posix
+    - glibc-iconv
+    - libgcc
+    - libstdc++
+    - libpq
+    - libreadline
+    # Security
+    - openssl
+    - ca-certificates-bundle
+    # Locales and time
+    - tzdata
+    - icu-data-full
+    # PAM for authentication
+    - linux-pam
+
+accounts:
+  groups:
+    - groupname: postgres
+      gid: 70
+  users:
+    - username: postgres
+      uid: 70
+      gid: 70
+      shell: /sbin/nologin
+      home: /var/lib/postgresql
+  run-as: 70
+
+entrypoint:
+  command: /usr/bin/postgres
+  shell: false
+  args:
+    - "-D"
+    - "/var/lib/postgresql/data"
+
+environment:
+  PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+  PGDATA: /var/lib/postgresql/data
+  POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --auth-local=trust"
+  LANG: en_US.UTF-8
+  LC_ALL: en_US.UTF-8
+  TZ: UTC
+
+paths:
+  - path: /var/lib/postgresql
+    type: directory
+    uid: 70
+    gid: 70
+  - path: /var/lib/postgresql/data
+    type: directory
+    uid: 70
+    gid: 70
+  - path: /var/run/postgresql
+    type: directory
+    uid: 70
+    gid: 70
+  - path: /tmp
+    type: directory
+    uid: 70
+    gid: 70
+
+archs:
+  - x86_64
+  - aarch64
+
+annotations:
+  org.opencontainers.image.source: "https://github.com/org/secureforge"
+  org.opencontainers.image.vendor: "SecureForge"
+  org.opencontainers.image.documentation: "https://secureforge.internal/docs/images/postgres"
+
+security:
+  no-shell: true
+  no-package-manager: true
+  read-only-rootfs: false   # PostgreSQL writes data files
+  drop-capabilities:
+    - ALL
+  seccomp-profile: default
+  no-new-privileges: true
+
+postgres-config:
+  ssl: "on"
+  ssl_cert_file: "/etc/ssl/server.crt"
+  ssl_key_file: "/etc/ssl/server.key"
+  ssl_min_protocol_version: "TLSv1.2"
+  password_encryption: "scram-sha-256"
+  log_connections: "on"
+  log_disconnections: "on"
+  log_duration: "off"
+  logging_collector: "off"   # Log to stdout for container
+  log_destination: "stderr"
+  max_connections: 100
+  shared_buffers: "256MB"
+
+compliance:
+  frameworks:
+    - cis-docker-1.6
+    - nist-sp800-190
+    - stig
+  fips-mode: false
+  stig-ready: true
+  sbom: true
